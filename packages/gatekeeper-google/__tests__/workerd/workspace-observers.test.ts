@@ -11,6 +11,7 @@ import {GatekeeperUserImpl} from "../../src/google";
 import {
   DRIVE_WRITES_GRANT, GOOGLE_DRIVE_RESOURCE, resourceUrlPatternsToOAuthScopes,
 } from "../../src/resources";
+import {docsGetResponse} from "../docs-fields";
 import {presentation, shape, slide, text} from "../slides-fixture";
 import type {TestHooks, UserAccount, WorkspaceBinding} from "./worker";
 
@@ -47,7 +48,11 @@ type FileNode = {
   name: string;
   mimeType: string;
   trashed: boolean;
-  capabilities?: {canListChildren?: boolean; canDownload?: boolean; canComment?: boolean; canShare?: boolean};
+  parents?: string[];
+  capabilities?: {
+    canListChildren?: boolean; canDownload?: boolean; canComment?: boolean; canShare?: boolean;
+    canAddChildren?: boolean; canCopy?: boolean;
+  };
 };
 
 type Observation = {
@@ -71,6 +76,11 @@ type WorkspaceBackendState = {
    * do one missing a scope.
    */
   refusals: Map<string, string>;
+  /**
+   * Observer tokens Docs, Sheets and Slides refuse with 403 and an error body that breaks off
+   * partway, as one cut off by the read timeout would.
+   */
+  stalled: Set<string>;
   /** Each file lookup an observer token made, as `<token> <host> <fileId>`. */
   lookups: string[];
 };
@@ -136,7 +146,8 @@ const FILES: Record<string, FileNode> = {
   [SHEET]: {id: SHEET, name: "Forecast", mimeType: SHEET_MIME, trashed: false},
   [DECK]: {id: DECK, name: "Review", mimeType: SLIDES_MIME, trashed: false},
   [LOCKED]: {
-    id: LOCKED, name: "Locked", mimeType: FOLDER_MIME, trashed: false, capabilities: {canListChildren: false},
+    id: LOCKED, name: "Locked", mimeType: FOLDER_MIME, trashed: false, parents: ["owner-root"],
+    capabilities: {canListChildren: false, canAddChildren: true},
   },
   [OPEN]: {
     id: OPEN, name: "Open", mimeType: FOLDER_MIME, trashed: false, capabilities: {canListChildren: true},
@@ -145,7 +156,8 @@ const FILES: Record<string, FileNode> = {
     id: RESTRICTED, name: "Restricted", mimeType: "text/csv", trashed: false, capabilities: {canDownload: false},
   },
   [REPORT]: {
-    id: REPORT, name: "Report", mimeType: "text/csv", trashed: false, capabilities: {canDownload: true},
+    id: REPORT, name: "Report", mimeType: "text/csv", trashed: false,
+    capabilities: {canDownload: true, canCopy: true},
   },
 };
 
@@ -153,7 +165,8 @@ const FILES: Record<string, FileNode> = {
  * Drive, Docs, Sheets and Slides as far as these reads and checks use them. Every lookup answers
  * the owner, and answers an observer only for the files `access` grants its token (Drive with
  * 404, the others with 403), failing with 500 for a token in `failing` and, in Docs, Sheets and
- * Slides, with a reasoned 403 for a token in `refusals`. Drive says of each file it shows whether
+ * Slides, with a reasoned 403 for a token in `refusals` and a 403 whose body breaks off for one in
+ * `stalled`. Drive says of each file it shows whether
  * the account may comment on it, which is not a token in `viewers` and anyone else, and whether
  * it may share it, which is not a token in `cannotShare` and anyone else. No file has comments,
  * every file is shared with its owner alone, and `about` answers the owner's identity. A token's
@@ -162,7 +175,7 @@ const FILES: Record<string, FileNode> = {
 function workspaceBackend(): WorkspaceBackend {
   const state: WorkspaceBackendState = {
     access: new Map(), viewers: new Set(), cannotShare: new Set(), failing: new Set(),
-    refusals: new Map(), lookups: [],
+    refusals: new Map(), stalled: new Set(), lookups: [],
   };
   const visible = (token: string, id: string): FileNode | undefined => {
     const node = token === OWNER_TOKEN || state.access.get(token)?.includes(id) ? FILES[id] : undefined;
@@ -190,6 +203,7 @@ function workspaceBackend(): WorkspaceBackend {
       return json({permissions: [OWNER_PERMISSION]});
     }
     if (url.pathname === "/drive/v3/about") return json({user: OWNER});
+    if (url.pathname === "/drive/v3/files/generateIds") return json({ids: ["copy-1"]});
     const id = decodeURIComponent(url.pathname.split("/").at(-1)!);
     if (observer) state.lookups.push(`${token} ${url.hostname} ${id}`);
     if (state.failing.has(token)) return json({error: {code: 500, message: "Backend error"}}, 500);
@@ -198,6 +212,14 @@ function workspaceBackend(): WorkspaceBackend {
       return json({error: {code: 403, status: "PERMISSION_DENIED", message: "Refused", details: [
         {"@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, domain: "googleapis.com"},
       ]}}, 403);
+    }
+    if (state.stalled.has(token) && url.hostname !== "www.googleapis.com") {
+      return new Response(new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new TextEncoder().encode('{"error": {"code": 403'));
+          controller.error(new Error("connection reset"));
+        },
+      }), {status: 403, headers: {"Content-Type": "application/json"}});
     }
     const node = visible(token, id);
     if (url.hostname === "www.googleapis.com" && url.pathname.startsWith("/drive/v3/files/")) {
@@ -208,9 +230,8 @@ function workspaceBackend(): WorkspaceBackend {
     if (!node) return json({error: {code: 403, message: "The caller does not have permission"}}, 403);
     switch (url.hostname) {
       case "docs.googleapis.com":
-        return json({
-          documentId: id, title: node.name, revisionId: "revision-1",
-          ...(url.searchParams.has("fields") ? {} : {tabs: [TAB]}),
+        return docsGetResponse(url, new Headers(init.headers), {
+          documentId: id, title: node.name, revisionId: "revision-1", tabs: [TAB],
         });
       case "sheets.googleapis.com":
         return json({
@@ -503,6 +524,23 @@ describe("Drive, Docs, Sheets and Slides verifyObserverAccess", () => {
       .toEqual({allowedObserverIds: ["viewer"]});
   });
 
+  it("allows a copy's result only to an account that can list the folder it goes into, though it can open the file", async () => {
+    const drive = workspaceHarness(
+      workspaceBackend(), "drive", {scope: {kind: "account"}, access: "write"},
+      [GOOGLE_DRIVE_RESOURCE.urlPattern, DRIVE_WRITES_GRANT]);
+    using session = await drive.driveSession();
+    expect(await session.copyFile(REPORT, {folderId: LOCKED}))
+      .toMatchObject({id: "copy-1", parentId: LOCKED, pending: true});
+    const copied = (await drive.observations())
+      .filter(observation => observation.title === "Check Google Drive copy");
+    expect(copied).toHaveLength(1);
+
+    const observers = [
+      {id: "viewer", userObjectId: await drive.observer("viewer-token", [REPORT, LOCKED], {drive: true})},
+    ];
+    expect(await drive.verify(observers, copied[0].subresources ?? [])).toEqual({allowedObserverIds: []});
+  });
+
   it("allows a Drive file's content only to an account that may download it, though it can see it", async () => {
     const drive = workspaceHarness(workspaceBackend(), "drive", {scope: {kind: "account"}});
     const observers = [
@@ -583,6 +621,17 @@ describe("Drive, Docs, Sheets and Slides verifyObserverAccess", () => {
     await expect(doc.verify(observers, [`docs/document/${DOC}`])).rejects.toThrow(/http=403/);
 
     backend.state.refusals.clear();
+    expect(await doc.verify(observers, [`docs/document/${DOC}`])).toEqual({allowedObserverIds: ["reader"]});
+  });
+
+  it("throws when Docs refuses with an error it could not finish reading, and asks again next time", async () => {
+    const backend = workspaceBackend();
+    const doc = workspaceHarness(backend, "doc", {documentId: DOC});
+    const observers = [{id: "reader", userObjectId: await doc.observer("reader-token", [DOC])}];
+    backend.state.stalled.add("reader-token");
+    await expect(doc.verify(observers, [`docs/document/${DOC}`])).rejects.toThrow(/http=403/);
+
+    backend.state.stalled.clear();
     expect(await doc.verify(observers, [`docs/document/${DOC}`])).toEqual({allowedObserverIds: ["reader"]});
   });
 

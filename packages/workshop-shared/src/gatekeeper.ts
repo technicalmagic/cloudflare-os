@@ -17,6 +17,7 @@
 // `Adapter` type is the root interface implemented by the service binding.
 
 import type { WorkerEntrypoint, DurableObject, RpcTarget, RpcStub } from "cloudflare:workers";
+import type { GadgetFocus, UiModule } from "./gadget-ui.js";
 
 /**
  * A pagination cursor.
@@ -327,6 +328,12 @@ export type ResourceDescription = {
   hasSlashCommands?: true;
 
   /**
+   * Indicates that the connection can be drawn as a whole: getGadgetUi() is available, and its
+   * code draws this resource from a session of it.
+   */
+  hasGadgetUi?: true;
+
+  /**
    * Some resources implement the ability for the client to subscribe to events. The application
    * implements a "hook", which is a WorkerEntrypoint that implements the TypeScript interface
    * named by `hookTsType` (which must be one of the exports from `getTypescriptTypes()`).
@@ -396,6 +403,14 @@ export type SupportedResource = {
    * configurator returns, so it may carry several settings.
    */
   creationConfigurationDescription?: string;
+
+  /**
+   * With `creationConfigurator`: the content types (MIME) of files the user can save as a resource
+   * of this type through GatekeeperUser.saveFile(), best first, e.g. a word processor's document
+   * type lists the docx MIME type. The Workshop offers a save for a gadget export whose content
+   * type is exactly a listed one. Callers gate on this rather than probing.
+   */
+  savableFrom?: string[];
 
   /**
    * The stable ID of the type whose connect card this type appears on, instead of a card of its
@@ -958,9 +973,23 @@ export interface GatekeeperUser extends WorkerEntrypoint {
    * default, or on the configuration the agent suggested (see ResourceConfiguratorHost.
    * getInitialResource()), and its collectResourceUrl() returns the vendor-defined value passed to
    * Gatekeeper.applyCreation(). The choice must not change the simulated resource's interface.
-   * Present when the type sets SupportedResource.creationConfigurator.
+   * With `purpose` "save" (omitted means "create") the user is instead choosing where saveFile()
+   * puts a new resource, there is no agent, and the frame is ready only once this account can save
+   * there. Present when the type sets SupportedResource.creationConfigurator.
    */
-  startCreationConfigurator?(resourceTypeId: string): Promise<GatekeeperUiFrame>;
+  startCreationConfigurator?(resourceTypeId: string, purpose?: "create" | "save")
+      : Promise<GatekeeperUiFrame>;
+
+  /**
+   * Save `file`, of the MIME type `contentType`, as a resource of the type `resourceTypeId` in
+   * this account, at the user's own request: no agent is involved and nothing is simulated.
+   * `destination` is either what the creation configurator returned for purpose "save", which
+   * makes a new resource named `name`, or the URL an earlier save returned, which replaces that
+   * resource's content and keeps its name. Returns the saved resource's URL. Present when the type
+   * sets SupportedResource.savableFrom, which lists `contentType`.
+   */
+  saveFile?(resourceTypeId: string, destination: string, name: string, contentType: string,
+      file: ReadableStream<Uint8Array>): Promise<{ url: string }>;
 
   /**
    * Revoke this account connection. The GatekeeperUser, and all Gatekeepers created through it,
@@ -1258,6 +1287,29 @@ export interface Gatekeeper<Session> extends DurableObject {
 
   /** Returns the provider for describe().hasSlashCommands, if supported. */
   getSlashCommandProvider?(): Promise<SlashCommandProvider>;
+
+  /**
+   * Returns client-side code that draws this connection for a person, as a gadget's UI draws a
+   * gadget: its modules as a gadget's file tree holds its UI, each as written. `client.js` is the
+   * entry, and the import rules of a gadget's UI apply. Its default export's `main()` starts it, as
+   * `UiBundle.modules` says: a `client.js` with no default export, a gadget's legacy form, is
+   * refused, and one whose default export has no `main()` never starts.
+   *
+   * The connection is drawn as a gadget: a session from `startSession()` stands where a gadget's
+   * server would, as `main()`'s first argument. The code therefore holds no more than a gadget
+   * bound to this resource would, and its reads and actions go through the approval queue like any
+   * other. The Workshop records those reads against the connection's own workpiece, not against
+   * any gadget that binds it.
+   *
+   * describe().hasGadgetUi says the code draws the resource as a whole. A gatekeeper whose actions
+   * say where their change shows (`ActionDescription.location`) returns code that draws the item
+   * there, and leaves `hasGadgetUi` unset when that is all its code draws.
+   *
+   * Returns code only. The Workshop calls this with no session, so nothing here is an observation.
+   * The code may therefore not depend on anything read from the provider: what the resource holds
+   * is read by the code, through its session.
+   */
+  getGadgetUi?(): Promise<UiModule[]>;
 
   /**
    * Stream a self-contained Git pack containing the requested objects and related objects
@@ -1627,6 +1679,35 @@ export interface ApprovalQueue extends ObservationAuthorizer {
   bindHook<Hook extends RpcTarget>(
         controller: Fetcher<HookController<Hook>>, callback: RpcStub<Hook>,
         description: HookDescription): Promise<void>;
+
+  /**
+   * A Fetcher that applies this session's caller's fetch policy: which hosts the caller may reach,
+   * GET and HEAD only, no credentials. It is for code the gatekeeper hosts on the caller's behalf,
+   * such as a container's outbound traffic. The gatekeeper's own calls to its vendor keep using
+   * its own `fetch()`. A refused request is answered with a 403 (405 for the method) whose
+   * `Cloudflare-OS-Fetch-Refused` header says why, with the reason as its body. On
+   * `approval-requested`, which only an agent caller gets, nothing more need be done: the agent's
+   * turn ends, and it runs its code again once the user approves. A redirect goes back to the
+   * requester to follow, except a user-approved URL's, which the Fetcher follows itself: that
+   * response's `Cloudflare-OS-Fetch-Url` header names the URL it came from, since its `url` and
+   * `redirected` describe only the request sent.
+   *
+   * The workspace decides each request by its policy as it stands at that moment, and records the
+   * ones it allows, except requests to the deployment admin's trusted hosts: the Fetcher allows
+   * those itself, by the trusted hosts as they stood when it was made, and nothing records them.
+   * It may be stored, in the gatekeeper's Durable Object storage for example, and used from later
+   * calls. But a Fetcher taken in a session for an agent's code execution serves that execution:
+   * once it ends, the workspace refuses the requests it decides. So take a new Fetcher in each
+   * such session that hosts code.
+   *
+   * An environment the Fetcher filters serves one workspace. Data from one workspace and a
+   * Fetcher from another must never share it: an unrestricted workspace's Fetcher would let the
+   * other's restricted data out. To move an environment to another workspace, discard everything
+   * it retained first.
+   *
+   * Throws if the session has ended (see `requireLive()`).
+   */
+  getFetcher(): Promise<Fetcher>;
 }
 
 /** What a gadget is about to read from an external service, for `authorizeObservation()`. */
@@ -1818,6 +1899,27 @@ export type ActionDescription = {
    * rendered as Markdown, so a value needs no escaping to display as exactly itself.
    */
   fields?: ActionField[];
+
+  /**
+   * Where this action's change shows in the connection's UI (`Gatekeeper.getGadgetUi()`): the one
+   * item of the resource it changes, a file in a folder, as a focus of that UI. A host sends
+   * the UI to the anchor (`GadgetHost.onNavigate()`), and the UI draws the item through the
+   * connection's session, where it can show the change before it is approved. The label is the
+   * item's name, and a `context` goes unused: the description's other properties say what changes.
+   *
+   * It names the item and never a spot within it, and a host reads this much of its anchor,
+   * which is otherwise the gatekeeper's own. Actions with equal anchors change the same item.
+   * The anchor holds no space, and a focus the UI reports within the item is the item's anchor,
+   * a space, and the spot, which tells a host what item its user is at. Such a focus keeps to
+   * `MAX_FOCUS_ANCHOR_LENGTH` as any does, so an item's anchor leaves room for the spot.
+   *
+   * It is stored and sent with the description, to everyone who sees the workspace's action log
+   * and before any read of the item is authorized, so it holds nothing the description may not
+   * show them. Display only: it grants and checks nothing, the anchor the UI is sent is whatever
+   * a client gave, and it is unrelated to `ObservationDescription.subresources`. A gatekeeper
+   * leaves it out where it would not fit the limits of a `GadgetFocus`.
+   */
+  location?: GadgetFocus;
 
   /**
    * The gatekeeper's assertion that `description` and `fields` together reproduce, verbatim, every
@@ -2024,7 +2126,8 @@ export type GitObjectType = "commit" | "tree" | "blob" | "tag";
  *
  * This is a choice of representation, not a storage limit: no object is refused for its size.
  * It equals the workspace store's chunk size, so a buffered answer is never more than one stored
- * row's worth.
+ * row's worth. (A workspace near its storage quota does refuse new blobs larger than this; see
+ * `WORKSPACE_FILE_QUOTA_BYTES` in `@gadgets/workshop-shared/api`.)
  */
 export const MAX_BUFFERED_BLOB_SIZE = 1024 * 1024;
 
@@ -2102,7 +2205,8 @@ export interface GitCache extends RpcTarget {
 
   /**
    * Add an object to cache. Returns the computed oid. There is no size limit, but the object
-   * travels whole in one RPC message.
+   * travels whole in one RPC message, and a blob over MAX_BUFFERED_BLOB_SIZE is refused while the
+   * workspace is near its storage quota (`WORKSPACE_FILE_QUOTA_BYTES`).
    *
    * As with `get()`, the `content` must NOT include the `<type> <size>\0` header.
    *

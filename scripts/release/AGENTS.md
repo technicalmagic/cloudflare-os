@@ -7,6 +7,23 @@ How customer instances get deployed.
   the contract between this repo's CI and the deploy service, produced by `manifest-lib.ts` from each
   package's wrangler.jsonc with account-specific values replaced by placeholders (`$ACCOUNT_ID`,
   `$WORKER_NAME(...)`, `$SECRET(...)`, `$PUBLIC_BASE_URL`, ...).
+- The bundles are minified (`WORKER_BUNDLE_SETTINGS` in `scripts/worker-config.ts`). A release
+  carries no source map: `collectModules` drops the `.map` files, so an instance installed from a
+  release reports stack positions in the minified bundle. To read one, check out the release's
+  commit, run `pnpm build`, then `pnpm exec wrangler deploy --dry-run --outdir <dir>` in the
+  Worker's package, which writes the bundle with its map. The map fits the release when the
+  bundle's SHA-256 is the module's in the manifest.
+- The build fails if a bundle holds a character above U+00FF: V8 would store all of that Worker's
+  source two bytes per character. Minifying leaves one only in a regular expression literal or a
+  legal comment (`/*!`, `@license`).
+- Public CI runs the build on every pull request, forks included, so it must not need a secret or
+  a `CI_*` variable.
+- Each worker's manifest entry has a `kind`: `backend`, `router`, `gatekeeper` or `internal`. An
+  `internal` worker (`INTERNAL_WORKERS` in `manifest-lib.ts`, listed by name) is one that other
+  workers reach through a service binding and nothing routes to. Its kind is what says it is
+  deployed with every instance, as the backend and the router are: it is not `installable`, and it
+  carries no `shortName`, `BASE_URL`, inputs or `preinstall`, each of which belongs to a gatekeeper
+  install.
 - `upload-release.ts` mirrors the release to R2 content-addressed, manifest last; with `--candidate`
   the manifest lands under `candidates/<id>/` (invisible to the deploy service) so e2e can verify it,
   and `promote-release.ts` then copies it to `releases/<id>/` — publishing is that single

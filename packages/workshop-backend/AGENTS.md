@@ -40,6 +40,16 @@ belongs to the invocation that opened it, and once a Durable Object invocation h
 event the object receives ends its trace. So a turn keeps all its spans only while the request that
 started it (usually the browser session) stays open.
 
+## Agents and their runs
+
+A run is a chat an agent spawner started (`isAgentRun`). It records its spawner (`spawnerId`),
+which is its agent, and the gadget whose code started it (`spawnedByGadgetId`); a gadget's hook
+firing cannot be told from its UI, so no run names a hook. A legacy run may carry only its
+spawner's name (`spawnerName`), and a run not started by a gadget has no gadget id.
+`listChats()` pages by kind and by spawner off the chatMeta `byListing` index, and
+`listAgentSpawners()` lists each spawner with every gadget bound to it, leaving out bindings
+still provisional to any chat but the one asked about.
+
 ## Auto-provisioned gatekeepers
 
 A gatekeeper may declare `VendorDescription.autoProvisionsAccount`: it can mint a connected account
@@ -65,7 +75,10 @@ orthogonal — an account can declare either, both, or neither.
   wire it into a gadget's binding list with `setGadgetBinding` when the gadget's persistent code
   needs it.
 - The UI is hosted at `/gatekeepers/$appId` (the gatekeeper's vendor id, e.g.
-  `/gatekeepers/context`) via `startAppUi({ isAdmin })`.
+  `/gatekeepers/context`) via `startAppUi({ isAdmin })`. Anything after that prefix is the app's
+  own path, so apps can be deep-linked: the Workshop owns the URL and syncs it with the iframe over
+  `GatekeeperAppNavigation` (`@gadgets/workshop-shared/gatekeeper-app`); the Context Library uses
+  `/collections/<id>` and `/collections/<id>/files/<path>`.
 
 ## Admin settings
 
@@ -87,21 +100,29 @@ them:
 - Admin operations are exposed as an `AdminApi` capability obtained via
   `AuthenticatedApi.getAdminApi()` (returns null for non-admins). The admin check
   (`isDeploymentAdmin()` in `src/auth/config.ts`) runs once when the capability is minted, so the
-  individual methods don't re-check.
-- Every `AdminApi` setter is recorded in the deployment-wide audit log (`AdminAuditDurableObject`,
-  `src/admin-audit.ts`) before it takes effect: each `AdminSettings` mutator takes a trailing
-  `AdminSettingActor` and writes through `#mutateAdminConfig()`, which records the diff before
-  storing it (the site logo and featured blueprints, which live outside `AdminConfig`, record
-  explicitly first). A change whose record cannot be written is refused. See
-  [docs/admin-access.md](../../docs/admin-access.md).
-- The audit log's minimum retention, `ADMIN_AUDIT_RETENTION_MIN_DAYS`, is an env var beside
-  `ADMINS`, parsed in `src/admin-access.ts`, so that a compromised admin session cannot shorten it.
-  An invalid value falls back to 90 days. Admins choose a retention at or above it;
-  `adminAccessPolicy()` holds the choice there wherever it is enforced.
+  individual methods don't re-check, except for inspection: `inspectWorkspace()`, `inspectUser()`,
+  the `openForAdmin()` of the Overseer and of the user object, and every `AdminWorkspaceView` and
+  `AdminUserView` call re-check `isDeploymentAdmin()` and the view's expiry, and record each call
+  before anything it read leaves the server (`src/admin-view.ts`).
+- Every `AdminApi` setter is recorded in the deployment-wide audit log before it takes effect: each
+  `AdminSettings` mutator takes a trailing `AdminSettingActor` and writes through
+  `#mutateAdminConfig()`, which records the diff before storing it (the site logo and featured
+  blueprints, which live outside `AdminConfig`, record explicitly first). A change whose record
+  cannot be written is refused.
+- The admin access bounds, `ADMIN_WORKSPACE_ACCESS_MAX` and `ADMIN_AUDIT_RETENTION_MIN_DAYS`, are
+  env vars beside `ADMINS`, parsed in `src/admin-access.ts`, so that a compromised admin session
+  cannot widen them. The cap fails closed (any value that is not a level is `off`), and an invalid
+  floor falls back to 90 days. Admins choose a level and a retention within them;
+  `adminAccessPolicy()` holds the choice inside them wherever it is enforced.
+- Admin investigation rests on the `AdminAuditDurableObject` (`src/admin-audit.ts`, the
+  deployment-wide audit log) and the `UserDirectoryDurableObject` (`src/user-directory.ts`), which
+  lists users and workspaces for admins as well as serving user search, fed lazily by user DOs and
+  Overseers. See [docs/admin-access.md](../../docs/admin-access.md).
 - `user.ts:#assertResourceEnabled()` is the single core chokepoint where disabled
   gatekeepers/resources are enforced before a capability is minted. Both mints call it:
   `getGatekeeperClassFor()` (gadget/agent code can't reach it directly) and
   `createResourceGatekeeper()` (reached only through the agent's `createExternalResource` tool).
+  `saveFile()` mints nothing but writes to the vendor directly, so it calls it too.
 - In AI Gateway mode the deployment's models are admin settings too (`AdminConfig.modelModes`,
   `addedModels`, `modelSettings`, `addedProviders`, `providerOrder`, `modelOrder`,
   `userModelsEnabled`). `GatewayModels` in
@@ -115,5 +136,7 @@ For private read horizons, source-to-user fanout and notification recovery, read
 [the unread-state design](../../docs/user-unread-state.md). All unread-related data flows from
 Workspace DO to User DO: individual read commands use an authorized open workspace session;
 bulk read actions and unread queries use only local User DO state. Never add a User DO callback
-to the workspace for unread state or metadata. The workspace checks existing observer admission
-locally before fanout, without re-enrolling observers or calling gatekeeper verifiers per message.
+to the workspace for unread state or metadata. The workspace checks observer admission locally
+before fanout, without re-enrolling observers or calling verifiers per message; a collaborator
+behind on what fanout publishes is caught up first (see "Background reads" in
+`docs/observers.md` §10).

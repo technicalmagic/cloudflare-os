@@ -1,4 +1,5 @@
 import { logRpcFailure, rpcFailureDescription } from "./rpcErrors";
+import { ChatNotificationsMenu } from "./features/notifications/ChatNotificationsMenu";
 import { unreadCountOf, useUnreadState } from "./features/notifications/UnreadStateBridge";
 import { UnreadBadge } from "./features/notifications/UnreadBadge";
 import { ReadTimeline } from "./features/notifications/ReadTimeline";
@@ -6,6 +7,7 @@ import { TimelineReadItem } from "./features/notifications/TimelineReadItem";
 import { timelineReadRanges } from "./features/notifications/timelineReadRanges";
 import {
   Fragment,
+  createContext,
   isValidElement,
   memo,
   useState,
@@ -14,6 +16,7 @@ import {
   useRef,
   useMemo,
   useCallback,
+  useContext,
   type ComponentPropsWithoutRef,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
@@ -60,7 +63,7 @@ import {
   GitBranch,
 } from "@phosphor-icons/react";
 import { RpcStub, RpcTarget } from "capnweb";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import styles from "./ChatInterface.module.css";
 import {
@@ -76,6 +79,7 @@ import {
   AiChatHistoryPage,
   AiChatMetadata,
   AiChatMessage,
+  ChatEmbeds,
   AiChatSubscriber,
   ActionLogEntry,
   AiChatAuthorInfo,
@@ -84,8 +88,8 @@ import {
   AiToolCall,
   SlashCommandId,
   SlashCommandRequest,
-  ChatAttachmentHandle,
   ChatCodeBase,
+  ChatMessageOptions,
   WorkpieceId,
   BlueprintMerge,
   BlueprintOutput,
@@ -113,6 +117,7 @@ import { PENDING_CHECKING_COPY, PENDING_ERROR_COPY } from "./Activity";
 import { WorkshopButton, WorkshopIconButton, WorkshopInput } from "./components/WorkshopControls";
 import { WebFetchRequestCard } from "./features/web-fetch/WebFetchRequestCard";
 import { PendingChangesTray } from "./features/approvals/PendingChangesTray";
+import { previewKey, previewOf, type ConnectionPreview } from "./features/connection-preview/connectionPreview";
 import {
   chatRequestIds, pendingChangeGroups, type PendingChange,
 } from "./features/approvals/pendingChangeGroups";
@@ -141,13 +146,19 @@ import { formatFullTimestamp } from "./utils/formatTimestamp";
 import { copyToClipboard } from "./clipboard";
 import { isImeComposing } from "./keyboardEvent";
 import { ChatAttachmentGrid } from "./features/chat/attachments/ChatAttachmentGrid";
+import { readChatAttachment } from "./features/chat/attachments/readChatAttachment";
 import { ChatComposer } from "./features/chat/composer/ChatComposer";
+import { FocusChip } from "./features/gadget-focus/FocusChip";
+import { focusForChat, type PaneFocus, type TitledFocus } from "./features/gadget-focus/paneFocus";
 import { composerDraftStorageKey } from "./features/chat/composer/draft/composerDraft";
 import {
   findUnresolvedConflicts, listConflictedFiles, type UnresolvedConflict,
 } from "./features/chat/mergeConflicts";
 import { UnresolvedConflictsDialog } from "./features/chat/UnresolvedConflictsDialog";
 import { UiBlockCard, type UiBlockCardProps } from "./features/chat/UiBlockCard";
+import type { FileSnapshots } from "./features/chat/inlineFiles";
+import { FileLink } from "./features/chat/FileLink";
+import { FileImage, type FileImageLayout } from "./features/chat/FileImage";
 import { parseInlineHtmlBlocks } from "@gadgets/workshop-shared/inline-html-blocks";
 import { BlueprintProposalNotice } from "./features/blueprint-updates/BlueprintProposalNotice";
 import { appliedBlueprintMerges } from "./features/blueprint-updates/blueprintProposal";
@@ -1183,6 +1194,18 @@ function FormatMention({ format }: { format: MessageFormatRef }) {
   );
 }
 
+// What a sent message told the agent the user was focused on, under its bubble.
+function MessageFocusChip({ focus, onOpenFocus }: {
+  focus: TitledFocus;
+  onOpenFocus: (focus: TitledFocus) => void;
+}) {
+  return (
+    <div className="mt-1 flex max-w-[min(680px,78%)] justify-end">
+      <FocusChip focus={focus} onOpen={() => onOpenFocus(focus)} />
+    </div>
+  );
+}
+
 function CodeBlock({ children, ...props }: ComponentPropsWithoutRef<"pre">) {
   const code = isValidElement<{ children?: ReactNode }>(children) &&
       typeof children.props.children === "string"
@@ -1205,10 +1228,31 @@ function CodeBlock({ children, ...props }: ComponentPropsWithoutRef<"pre">) {
   );
 }
 
+// ReactMarkdown owns the image props. Context keeps its renderer's identity stable when files
+// arrive, so previously pinned files keep their downloaded bytes.
+const MarkdownFiles = createContext<{files?: FileSnapshots; layout?: FileImageLayout}>({});
+const MarkdownImage: NonNullable<Components["img"]> = ({ node: _node, src, alt, title, ...props }) => {
+  const {files, layout} = useContext(MarkdownFiles);
+  if (typeof src === "string" && src.startsWith("worktree://")) {
+    return files
+      ? <FileImage key={files.oids[src] ?? src} oid={files.oids[src]} alt={alt} title={title} readBlob={files.readBlob} layout={layout} />
+      : <span>{alt}</span>;
+  }
+  return <img {...props} src={src || undefined} alt={alt} title={title} />;
+};
+const MarkdownFileLink = ({ source, children, title }: { source: string; children: ReactNode; title?: string }) => {
+  const {files} = useContext(MarkdownFiles);
+  return <FileLink key={files?.oids[source] ?? source} source={source} files={files} title={title}>{children}</FileLink>;
+};
+const markdownUrlTransform: UrlTransform = (url, key, node) =>
+  ((key === "src" && node.tagName === "img") || (key === "href" && node.tagName === "a")) && url.startsWith("worktree://")
+    ? url : defaultUrlTransform(url);
+
 function getMarkdownComponents(
   mentionsByToken?: Map<string, Mention>,
 ): Components {
   return {
+    img: MarkdownImage,
     pre: ({ node: _node, ...props }) => <CodeBlock {...props} />,
     table: ({ node: _node, children, ...props }) => (
       <div className={styles.markdownTableWrapper}>
@@ -1226,6 +1270,9 @@ function getMarkdownComponents(
         }
       }
 
+      if (href?.startsWith("worktree://")) {
+        return <MarkdownFileLink source={href} title={props.title}>{children}</MarkdownFileLink>;
+      }
       const safeHref = safeExternalUrl(href);
       if (!safeHref) {
         return <>{children}</>;
@@ -1252,11 +1299,13 @@ const MARKDOWN_COMPONENTS_NO_CAPSULES = getMarkdownComponents();
  * single newlines as hard breaks, for text people typed rather than Markdown a model wrote.
  */
 export const MarkdownMessage = memo(function MarkdownMessage(
-  { message, capsules, formats, preserveLineBreaks }: {
+  { message, capsules, formats, preserveLineBreaks, files, fileLayout }: {
     message: string;
     capsules?: CapsuleSpecifier[];
     formats?: MessageFormatRef[];
     preserveLineBreaks?: boolean;
+    files?: FileSnapshots;
+    fileLayout?: FileImageLayout;
   },
 ): ReactNode {
   const tokenizedMessage = useMemo(
@@ -1280,14 +1329,16 @@ export const MarkdownMessage = memo(function MarkdownMessage(
     [preserveLineBreaks, tokenizedMessage],
   );
 
+  const fileContext = useMemo(() => ({files, layout: fileLayout}), [files, fileLayout]);
   return (
-    <ReactMarkdown
+    <MarkdownFiles value={fileContext}><ReactMarkdown
       skipHtml={true}
       remarkPlugins={remarkPlugins}
       components={components}
+      urlTransform={markdownUrlTransform}
     >
       {tokenizedMessage?.markdown ?? message}
-    </ReactMarkdown>
+    </ReactMarkdown></MarkdownFiles>
   );
 });
 
@@ -1304,23 +1355,28 @@ type AnswerBlocks = Omit<UiBlockCardProps, "block">;
  * An agent answer: Markdown prose, with each `<inline-html>` block drawn as a live view. A block
  * draws as it streams, and shows as code if its stored answer never closed it.
  */
-const AgentAnswer = (
+export const AgentAnswer = (
   { message, blocks, streaming }: { message: string; blocks: AnswerBlocks; streaming: boolean },
 ): ReactNode => {
   // ChatInterface renders every message again on each streamed delta; an answer is parsed only
   // when it changes.
   const parts = useMemo(() => parseInlineHtmlBlocks(message, { streaming }), [message, streaming]);
+  // The caller rebuilds blocks, but unchanged pins must not invalidate MarkdownMessage's memo.
+  const oids = blocks.files?.oids, readBlob = blocks.files?.readBlob;
+  const files = useMemo(() => oids && readBlob ? { oids, readBlob } : undefined, [oids, readBlob]);
 
+  const imageLayout = useMemo(() => ({scrollRoot: blocks.scrollRoot, onHeightChange: blocks.onHeightChange}),
+      [blocks.scrollRoot, blocks.onHeightChange]);
   return parts.map((part, i) => {
     switch (part.kind) {
       case "text":
-        return <MarkdownMessage key={i} message={part.text} />;
+        return <MarkdownMessage key={i} message={part.text} files={files} fileLayout={imageLayout} />;
       case "block":
       case "open":
         // An open block's view stays the closed block's: the same component, at the same place.
         return part.kind === "open" && !streaming
           ? <MarkdownMessage key={i} message={asCodeBlock(part.text)} />
-          : <UiBlockCard key={i} {...blocks} block={part} />;
+          : <UiBlockCard key={i} {...blocks} files={files} block={part} />;
     }
   });
 };
@@ -1893,6 +1949,7 @@ export type StreamingAnswer = {
   author: AiChatAuthorInfo;
   text: string;
   reasoning: string;
+  embeds?: ChatEmbeds;
 };
 
 export function buildChatDisplayEntries(
@@ -2138,7 +2195,7 @@ export function buildChatDisplayEntries(
 
   // Drawn as the message it will become, after the model-change row that message will get.
   if (answers.streaming) {
-    const {key, chatId, author, text, reasoning} = answers.streaming;
+    const {key, chatId, author, text, reasoning, embeds} = answers.streaming;
     const message: AiChatMessage = {
       type: "message",
       chatId,
@@ -2149,6 +2206,7 @@ export function buildChatDisplayEntries(
       author,
       message: text,
       reasoning,
+      embeds,
     };
     maybePushModelChange(message);
     result.push({type: "message", key, message, streaming: true});
@@ -2400,6 +2458,8 @@ interface ChatInterfaceProps {
   autoApproval?: AutoApprovalChannel;
   // Opens the Activity pane, which is where a standing auto-approval rule is turned off again.
   onViewActivity?: (view: ActivityView) => void;
+  // The previews offered of what has changes waiting, and what opens one beside the chat.
+  connectionPreviews?: { offered: readonly ConnectionPreview[]; onOpen: (preview: ConnectionPreview) => void };
   sidebarMode?: boolean;
   sidebarWidth?: number;
   onSidebarResize?: (width: number) => void;
@@ -2412,6 +2472,12 @@ interface ChatInterfaceProps {
   constrainChatWidth?: boolean;
   // Opens a workpiece the transcript offers (a created gadget's app, a created worktree's code).
   onOpenGadget: (workpieceId: WorkpieceId) => void;
+  // What the workspace pane is showing, which the composers offer to send as the message's focus.
+  paneFocus?: PaneFocus;
+  // The last focus offer either pane has made, shown or not, which a message sent turns down too.
+  latestFocusOffer?: number;
+  // Opens a sent message's focus: its gadget and, if it has one, the spot within it.
+  onOpenFocus: (focus: TitledFocus) => void;
 
   // The output format a workpiece was built as, so a created-app card can name and draw it as the
   // Document (or whatever) it is rather than a generic app.
@@ -2507,6 +2573,7 @@ type ProvisionalToolCallState = {
 
 type ProvisionalChatState = {
   text: string;
+  embeds?: ChatEmbeds;
   reasoning: string;
   // The React key of the row the streamed text and reasoning are drawn in, minted when they start.
   // The stored message keeps it (see answerKeysRef), so the views in it keep running.
@@ -2532,6 +2599,7 @@ function createProvisionalChatState(): ProvisionalChatState {
 
 function clearProvisionalTextState(state: ProvisionalChatState) {
   state.text = "";
+  state.embeds = undefined;
   state.reasoning = "";
   state.answerKey = undefined;
   state.toolCalls = [];
@@ -2604,6 +2672,7 @@ function ChatInterface({
   onAgentActiveChange,
   autoApproval,
   onViewActivity,
+  connectionPreviews,
   sidebarMode,
   sidebarWidth = 280,
   onSidebarResize,
@@ -2613,7 +2682,19 @@ function ChatInterface({
   constrainChatWidth,
   onOpenGadget,
   outputOfWorkpiece,
+  paneFocus,
+  latestFocusOffer,
+  onOpenFocus,
 }: ChatInterfaceProps) {
+  // The focus offer a sent message already had, with its chip or without. Kept here rather than in
+  // a composer, because a new chat's first message opens the chat, whose composer is another one.
+  // An earlier offer is spent with it: closing a preview shows the gadget's again.
+  const [usedFocusOffer, setUsedFocusOffer] = useState<number | null>(null);
+  const unusedPaneFocus = paneFocus && usedFocusOffer !== null && paneFocus.offerId <= usedFocusOffer
+    ? undefined : paneFocus;
+  // Offers only count up, and sends in two chats can finish out of order.
+  const onFocusOfferUsed = (offerId: number) =>
+    setUsedFocusOffer((used) => used !== null && used > offerId ? used : offerId);
   // Persistent cache that survives reconnects
   const toasts = useKumoToastManager();
   const { authenticatedApi, currentUser, isCurrentUserConfirmed } = useAuthenticatedApi();
@@ -2987,7 +3068,7 @@ function ChatInterface({
     }
     const unreadByRun = new Map<number, number>();
     for (const item of unread?.chats ?? []) {
-      if (item.workspaceId === workspaceId && item.unreadMessageCount > 0) {
+      if (item.workspaceId === workspaceId && item.unreadMessageCount > 0 && item.notificationsEnabled !== false) {
         unreadByRun.set(item.chatId, item.unreadMessageCount);
       }
     }
@@ -3138,6 +3219,7 @@ function ChatInterface({
   const streamingKey = currentProvisionalState?.answerKey;
   const streamingAuthor = currentChatMetadata?.activeAgent;
   const streamingText = currentProvisionalState?.text ?? "";
+  const streamingEmbeds = currentProvisionalState?.embeds;
   const streamingReasoning = showThinkingTraces ? (currentProvisionalState?.reasoning ?? "") : "";
   const displayEntries = useMemo(
     () =>
@@ -3151,11 +3233,11 @@ function ChatInterface({
             streaming: selectedChatId !== null && streamingKey !== undefined && streamingAuthor &&
                 (streamingText.trim() !== "" || streamingReasoning !== "")
               ? {key: streamingKey, chatId: selectedChatId, author: streamingAuthor,
-                 text: streamingText, reasoning: streamingReasoning}
+                 text: streamingText, reasoning: streamingReasoning, embeds: streamingEmbeds}
               : undefined,
           }),
     [currentMessages, messageStates, currentCompactions, resolveToolOutput, selectedChatId,
-     streamingKey, streamingAuthor, streamingText, streamingReasoning],
+     streamingKey, streamingAuthor, streamingText, streamingReasoning, streamingEmbeds],
   );
 
   const entryTopClasses = useMemo(() => {
@@ -3433,6 +3515,7 @@ function ChatInterface({
     ? JSON.stringify(codeChatMetadata.codeBase ?? null) : undefined;
   const codeChangesVersion =
     codeChatId !== null ? (changesVersionsRef.current.get(codeChatId) ?? 0) : 0;
+  const readFileBlob = useCallback((oid: string) => overseer.readBlob(oid), [overseer]);
   useEffect(() => {
     if (codeChatId === null || codeBaseSignature === undefined ||
         !cacheRef.current.messages.has(codeChatId) ||
@@ -3728,6 +3811,7 @@ function ChatInterface({
           break;
         case "textDelta":
           provisional.text += event.delta;
+          if (event.embeds) provisional.embeds = {...provisional.embeds, ...event.embeds};
           break;
         case "reasoningDelta":
           provisional.reasoning += event.delta;
@@ -4092,12 +4176,10 @@ function ChatInterface({
   const handleSend = async (
     messageText?: string | SlashCommandRequest,
     modelId?: string | null,
-    capsules?: CapsuleSpecifier[],
-    attachments?: ChatAttachmentHandle[],
-    formats?: MessageFormatRef[],
+    options?: ChatMessageOptions,
   ) => {
     const message = typeof messageText === "string" ? messageText.trim() : messageText ?? "";
-    if (!message && (!attachments || attachments.length === 0)) return;
+    if (!message && !options?.attachments?.length) return;
 
     // Use provided modelId or fall back to selectedModel
     const model = modelId !== undefined ? modelId : selectedModel;
@@ -4105,19 +4187,11 @@ function ChatInterface({
     try {
       if (selectedChatId === null) {
         // Create a new chat (with optional capsules).
-        const newChatId = await overseer.newChat(
-            message, model, capsules, attachments, formats);
+        const newChatId = await overseer.newChat(message, model, options);
         onNavigateToChatRef.current(newChatId);
       } else {
         // Send message to existing chat.
-        await overseer.sendChatMessage(
-          selectedChatId,
-          message,
-          model,
-          capsules || undefined,
-          attachments || undefined,
-          formats,
-        );
+        await overseer.sendChatMessage(selectedChatId, message, model, options);
       }
     } catch (err) {
       if (!logRpcFailure("Failed to send message:", err, { reportSite: "chat.send" })) {
@@ -4135,16 +4209,13 @@ function ChatInterface({
   const handleNewChatSend = async (
     messageText?: string | SlashCommandRequest,
     modelId?: string | null,
-    capsules?: CapsuleSpecifier[],
-    attachments?: ChatAttachmentHandle[],
-    formats?: MessageFormatRef[],
+    options?: ChatMessageOptions,
   ) => {
     const message = typeof messageText === "string" ? messageText.trim() : messageText ?? "";
-    if (!message && (!attachments || attachments.length === 0)) return;
+    if (!message && !options?.attachments?.length) return;
     const model = modelId !== undefined ? modelId : selectedModel;
     try {
-      const newChatId = await overseer.newChat(
-          message, model, capsules, attachments, formats);
+      const newChatId = await overseer.newChat(message, model, options);
       onNavigateToChatRef.current(newChatId);
     } catch (err) {
       if (!logRpcFailure("Failed to create new chat:", err, { reportSite: "chat.new" })) {
@@ -4668,6 +4739,12 @@ function ChatInterface({
       vendorBranding={vendorBranding}
       actions={trayActions}
       bulk={bulkResolve}
+      // Of the oldest request, which is the one approved first.
+      previewFor={group => {
+        const key = previewKey(previewOf(group.gatekeeperId, group.entries[0]));
+        const preview = connectionPreviews?.offered.find(offered => previewKey(offered) === key);
+        return preview && { title: preview.title, onOpen: () => connectionPreviews?.onOpen(preview) };
+      }}
     />
   );
 
@@ -5628,7 +5705,10 @@ function ChatInterface({
               <div key={chat.id} className="relative">
                 {(() => {
                   const isRenaming = renamingChatId === chat.id;
+                  const readState = unread?.chats?.find(item =>
+                    item.workspaceId === workspaceId && item.chatId === chat.id);
                   const unreadMessageCount = unreadCountOf(unread, workspaceId, chat.id);
+                  const notificationsEnabled = readState?.notificationsEnabled ?? !chat.notificationsRequireParticipation;
                   return (
                   <div
                     onClick={isRenaming ? undefined : () => onNavigateToChat(chat.id)}
@@ -5721,7 +5801,7 @@ function ChatInterface({
                         })()}
                       </div>
                     </div>
-                    {!isRenaming && (
+                    {!isRenaming && notificationsEnabled && (
                       <UnreadBadge count={unreadMessageCount} />
                     )}
                     {!isRenaming && (
@@ -5747,6 +5827,9 @@ function ChatInterface({
                           <DropdownMenu.Item disabled={!unread?.chats || unreadMessageCount > 0} onClick={() => {
                             void unread?.markUnread(overseer, chat.id).catch(() => {});
                           }}>Mark thread unread</DropdownMenu.Item>
+                          <ChatNotificationsMenu overseer={overseer} chatId={chat.id}
+                            enabled={notificationsEnabled} override={readState?.notificationsEnabledOverride}
+                            disabled={!unread?.chats} />
                           <DropdownMenu.Item
                             icon={<Pencil className="size-3" />}
                             onClick={() => startListRename(chat.id, chat.title)}
@@ -5791,6 +5874,9 @@ function ChatInterface({
             }
             getOverseer={getOverseer}
             onSend={handleNewChatSend}
+            focusOffer={focusForChat(unusedPaneFocus, null)}
+            onFocusOfferUsed={onFocusOfferUsed}
+            latestFocusOffer={latestFocusOffer}
             isAgentActive={false}
             models={availableModels}
             selectedModel={selectedModel === null ? null : { id: selectedModel }}
@@ -6295,8 +6381,8 @@ function ChatInterface({
                               {msg.attachments && msg.attachments.length > 0 && (
                                 <ChatAttachmentGrid
                                   attachments={msg.attachments}
-                                  loadContent={(attachment) =>
-                                    overseer.getChatAttachmentContent(msg.chatId, attachment.id)}
+                                  loadContent={(attachment, signal, limit) =>
+                                    readChatAttachment(overseer, msg.chatId, attachment, signal, limit)}
                                 />
                               )}
                               {/* A message that is only attachments has no bubble. */}
@@ -6324,6 +6410,9 @@ function ChatInterface({
                                     />
                                   )}
                                 </div>
+                              )}
+                              {msg.focus && (
+                                <MessageFocusChip focus={msg.focus} onOpenFocus={onOpenFocus} />
                               )}
                               {endsUserGroup && (
                                 <div className="mt-0.5 flex items-center justify-end gap-2 pr-1 text-[11px] leading-4 text-kumo-inactive opacity-100 transition-opacity duration-150 ease-out sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
@@ -6377,7 +6466,8 @@ function ChatInterface({
                                   {msg.author.type === "agent" ? (
                                     <AgentAnswer
                                       message={msg.message}
-                                      blocks={{ onSendMessage: handleSend, sendBlockedReason, onHeightChange: keepAtBottom, scrollRoot: messagesContainerRef }}
+                                      blocks={{ onSendMessage: handleSend, sendBlockedReason, onHeightChange: keepAtBottom,
+                                        scrollRoot: messagesContainerRef, files: msg.embeds ? {oids: msg.embeds, readBlob: readFileBlob} : undefined }}
                                       streaming={entry.streaming === true}
                                     />
                                   ) : (
@@ -6603,7 +6693,8 @@ function ChatInterface({
                                       </button>
                                     </Tooltip>
                                   )}
-                                  {isLast && msg.code !== "usage_limit" && (
+                                  {/* A retry can't run while the workspace's storage is full. */}
+                                  {isLast && msg.code !== "usage_limit" && msg.code !== "storage_full" && (
                                     <Tooltip content={msg.code === "stopped" ? "Continue where the agent stopped." : "Retry the last action."} asChild>
                                       <button
                                         type="button"
@@ -6852,6 +6943,9 @@ function ChatInterface({
                           <div className={`${userBubbleClassName} opacity-60`}>
                             <MarkdownMessage message={steer.text} preserveLineBreaks />
                           </div>
+                          {steer.focus && (
+                            <MessageFocusChip focus={steer.focus} onOpenFocus={onOpenFocus} />
+                          )}
                           {next?.author.id !== steer.author.id && (
                             <div className="mt-1 flex items-center justify-end gap-2 pr-1 text-[11px] leading-4 text-kumo-inactive">
                               {!(hideOwnUserName && steer.author.id === currentUser?.id) && (
@@ -6879,6 +6973,9 @@ function ChatInterface({
                     }
                     getOverseer={getOverseer}
                     onSend={handleSend}
+                    focusOffer={focusForChat(unusedPaneFocus, selectedChatId)}
+                    onFocusOfferUsed={onFocusOfferUsed}
+                    latestFocusOffer={latestFocusOffer}
                     isAgentActive={isAgentActive}
                     models={availableModels}
                     selectedModel={selectedModel === null ? null : {
@@ -6952,7 +7049,7 @@ function ChatInterface({
         }}
       >
         <Dialog
-          className="!z-[1000] !w-[min(440px,calc(100vw-32px))] overflow-hidden bg-kumo-base p-0 !top-[20%] !-translate-y-0"
+          className="!z-[1000] p-0 sm:w-[440px]"
           size="sm"
         >
           <div className="flex items-start justify-between gap-4 border-b border-kumo-line px-5 py-4">
@@ -6981,7 +7078,7 @@ function ChatInterface({
             />
           </div>
 
-          <div className="flex items-center justify-end gap-2 border-t border-kumo-line bg-kumo-base px-5 py-3">
+          <div className="flex items-center justify-end gap-2 border-t border-kumo-line px-5 py-3">
             <Dialog.Close
               render={(props) => (
                 <WorkshopButton

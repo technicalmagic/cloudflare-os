@@ -42,8 +42,10 @@
 //   records (`headCommit`/`pinBase`/`baseCommit`), live chats' pinned commits, the pin
 //   declarations in chat logs and compaction checkpoints (closed epochs are reconstructed from
 //   them), and the `observedOid` blob stamps (and legacy `observedCommit` stamps) on chats'
-//   readFile tool calls, attachment originals, and whole-file `setBytes` references in live chat
-//   changes. A future GC must root read stamps or let agent replay tolerate a missing object by
+//   readFile tool calls, attachment originals, whole-file `setBytes` references in live chat
+//   changes, and the blob OIDs in chat messages' `embeds` (a pin of an unaccepted text file writes
+//   a blob that only its message names once the change is reverted). A future GC must root read
+//   stamps or let agent replay tolerate a missing object by
 //   eliding the read. Objects pulled from remotes are re-pullable through their metadata. A
 //   chunked blob's index row keeps its chunk rows alive: a chunk is live iff it is reachable
 //   as an object in its own right, or is named by a live index row.
@@ -184,15 +186,52 @@ export interface GitPullDelegate {
 // Errors
 
 /**
- * A worktree file's *content* cannot be presented as text: it is binary (holds a NUL) or is not
- * valid UTF-8. Never a matter of size. The message is the agent-visible, path-flavored
- * description. Distinct from path-shape errors (symlink/gitlink/directory) and from
- * transient pull failures so callers can tell "fine to overwrite whole, but unreadable and
- * undiffable" apart from errors that must propagate: the Worktree binding's writeFile falls
- * back to a whole-file `set` on this error (and only this error), and its grep/diff render it
- * as a skip note.
+ * A worktree file's *content* cannot be presented as text: it is binary (holds a NUL), is not
+ * valid UTF-8, or is too large for a new read to hold whole (assertWholeTextFits). The message
+ * is the agent-visible, path-flavored description. Distinct from path-shape errors
+ * (symlink/gitlink/directory) and from transient pull failures so callers can tell "fine to
+ * overwrite whole, but unreadable and undiffable" apart from errors that must propagate: the
+ * Worktree binding's writeFile falls back to a whole-file `set` on this error (and only this
+ * error), and its grep/diff render it as a skip note.
  */
 export class UnreadableContentError extends Error {}
+
+/**
+ * The largest file a new read or edit holds whole as text. Its bytes and its decoded text are
+ * held together, which for a larger one, such as a 100 MiB upload, would crowd the Durable
+ * Object's 128 MB of memory; it is read by window or as bytes instead.
+ */
+export const MAX_WHOLE_TEXT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The most lines, counted as line breaks, that a new read or edit holds as whole text. An edit
+ * holds its file as a string per line, which for a file of short lines, such as a long
+ * single-column CSV of millions of rows, takes many times its bytes.
+ */
+export const MAX_WHOLE_TEXT_LINES = 1_000_000;
+
+/** Whether a new read or edit may hold a blob whole as text; see MAX_WHOLE_TEXT_BYTES and MAX_WHOLE_TEXT_LINES. */
+export function fitsWholeText(reader: BlobReader): boolean {
+  return reader.size <= MAX_WHOLE_TEXT_BYTES && reader.newlines <= MAX_WHOLE_TEXT_LINES;
+}
+
+/**
+ * Options for a whole-text read. `limited` refuses a file that doesn't fitsWholeText()
+ * (UnreadableContentError) before any of it is read, as every new read or edit must. Replay and the
+ * folding of a chat's saved changes leave it unset: an edit saved before the limit existed must
+ * still apply to its base.
+ */
+export interface WholeTextReadOptions { limited?: boolean }
+
+/** Refuses a whole-text read of a blob that doesn't fitsWholeText(); see WholeTextReadOptions. */
+export function assertWholeTextFits(reader: BlobReader, path: string): void {
+  if (!fitsWholeText(reader)) {
+    throw new UnreadableContentError(`${path} is ${reader.size} bytes in ${reader.newlines} ` +
+        "lines, too large to read or edit as whole text (the most is " +
+        `${MAX_WHOLE_TEXT_BYTES / (1024 * 1024)} MiB and ${MAX_WHOLE_TEXT_LINES} lines). Read it ` +
+        "by window (readFile with startLine and lineCount), search it with grep, or read its bytes.");
+  }
+}
 
 /** A regular file's tree entry, given as is: its mode and its blob's oid. */
 export interface FileEntry {
@@ -275,7 +314,14 @@ const TEXT_DECODER_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: t
  * gatekeeper-facing paths (submitAction, lazy reads) all funnel through it.
  */
 export class WorkspaceGitCache {
-  constructor(private storage: GitCacheStorage, private puller: GitPullDelegate) {}
+  /**
+   * `assertRoom` refuses a new blob over CHUNK_MAX_SIZE the workspace has no room for, by
+   * throwing: it is called with such a blob's size, when known, before any of it is stored, and
+   * with each new chunk's size as that is stored. Only a blob over CHUNK_MAX_SIZE stores chunks,
+   * so a smaller one, even streamed, is never refused.
+   */
+  constructor(private storage: GitCacheStorage, private puller: GitPullDelegate,
+              private assertRoom: (byteLength: number) => void = () => {}) {}
 
   // -------------------------------------------------------------------------------------
   // Local object access
@@ -369,7 +415,7 @@ export class WorkspaceGitCache {
       }
       this.storage.gitObjects.put(object.record);
     } else if (object.type === "blob" && object.payload.byteLength > CHUNK_MAX_SIZE) {
-      let writer = new BlobWriter(this.storage.gitObjects, object.payload.byteLength);
+      let writer = this.#blobWriter(object.payload.byteLength);
       writer.write(object.payload);
       let blob = writer.finish();
       if (blob.record === undefined || blob.oid !== oid) {
@@ -380,6 +426,20 @@ export class WorkspaceGitCache {
       this.storage.gitObjects.put({ oid, data: encodeLooseObject(object.type, object.payload) });
     }
     this.#extendToReferents(oid, object);
+  }
+
+  // A writer for a blob over CHUNK_MAX_SIZE, whose chunk rows are refused once the workspace has
+  // no room for them (see the constructor).
+  #blobWriter(byteLength: number | undefined): BlobWriter {
+    if (byteLength !== undefined && byteLength > CHUNK_MAX_SIZE) this.assertRoom(byteLength);
+    let objects = this.storage.gitObjects;
+    return new BlobWriter({
+      get: oid => objects.get(oid),
+      put: record => {
+        this.assertRoom(record.data.byteLength);
+        objects.put(record);
+      },
+    }, byteLength);
   }
 
   // Stores an object authored here -- a file's blob, a tree, a commit -- unless it is already
@@ -419,7 +479,13 @@ export class WorkspaceGitCache {
    */
   async writeBlobStream(stream: ReadableStream<Uint8Array>, byteLength?: number)
       : Promise<BytesRef> {
-    let writer = new BlobWriter(this.storage.gitObjects, byteLength);
+    let writer: BlobWriter;
+    try {
+      writer = this.#blobWriter(byteLength);
+    } catch (err) {
+      await stream.cancel(err).catch(() => {});
+      throw err;
+    }
     for await (let piece of readStreamPieces(stream)) writer.write(piece);
     let blob = writer.finish();
     if (!this.hasLocalObject(blob.oid)) {
@@ -652,9 +718,13 @@ export class WorkspaceGitCache {
   /**
    * Walks the commit graph from `oid` (the commit itself first, then its ancestry), returning up
    * to `depth` commits' metadata, each commit once. Traversal order for merge commits follows
-   * git log's default (reverse chronological).
+   * git log's default (reverse chronological). With `stopAtMissing`, a parent this store does not
+   * hold ends that line of the walk instead of throwing: a commit pulled without its history (a
+   * worktree's checkout) still lists as far as the store goes. `oid` itself must be held either
+   * way.
    */
-  readCommitLog(oid: string, options: { depth?: number } = {}): CommitInfo[] {
+  readCommitLog(oid: string, options: { depth?: number, stopAtMissing?: boolean } = {})
+      : CommitInfo[] {
     // A commit that two parents of a merge both lead to is listed once, however its date
     // compares with the commits between: commits written in the same second tie. A gadget that
     // has merged releases of blueprints has such commits: the releases that those were built on.
@@ -678,6 +748,7 @@ export class WorkspaceGitCache {
       for (let parent of next.commit.parents) {
         if (reached.has(parent)) continue;
         reached.add(parent);
+        if (options.stopAtMissing && !this.hasLocalObject(parent)) continue;
         tips.push({ oid: parent, commit: this.readCommitObject(parent) });
       }
     }
@@ -821,7 +892,7 @@ export class WorkspaceGitCache {
       resolveLargeBase: oid => usable(oid) ? this.openLocalBlob(oid) : undefined,
       openBlobSink: size => {
         if (size <= CHUNK_MAX_SIZE) return undefined;
-        let writer = new BlobWriter(this.storage.gitObjects, size);
+        let writer = this.#blobWriter(size);
         return {
           write: piece => writer.write(piece),
           finish: () => {
@@ -912,7 +983,8 @@ export class WorkspaceGitCache {
    * recorded sources (`onRemote ∪ pullableFrom`, trying each recorded gatekeeper on failure).
    * All requests in one call share `hints` (batch callers group by expected type).
    *
-   * Throws if an object cannot be obtained. No object is ever refused for its size.
+   * Throws if an object cannot be obtained. No object is refused for its size, but one over
+   * CHUNK_MAX_SIZE is refused while the workspace has no room for it (see the constructor).
    */
   async ensureGitObjects(oids: GitOid[], hints: GitPullHints): Promise<void> {
     let missing = [...new Set(oids)].filter(oid => !this.hasLocalObject(oid));
@@ -1043,10 +1115,12 @@ export class WorkspaceGitCache {
    * full-tree materialization) and fault-pulling whatever is missing. Regular files only:
    * a symlink or submodule (gitlink) path throws a descriptive error naming its target, a
    * directory path or absent entry throws "no such file", and binary (non-UTF-8 / NUL-bearing)
-   * content throws a clean, path-specific error. A file of any size is read whole.
+   * content throws a clean, path-specific error. A file of any size is read whole unless
+   * `options.limited` (see WholeTextReadOptions).
    */
-  async readFileAtCommit(commitOid: GitOid, path: string): Promise<string> {
-    let text = await this.readFileAtCommitIfExists(commitOid, path);
+  async readFileAtCommit(commitOid: GitOid, path: string, options?: WholeTextReadOptions)
+      : Promise<string> {
+    let text = await this.readFileAtCommitIfExists(commitOid, path, options);
     if (text === undefined) throw new Error(`${path}: no such file`);
     return text;
   }
@@ -1059,8 +1133,9 @@ export class WorkspaceGitCache {
    * content: "no base text" is an ordinary state there ("edit of absent file" is then the
    * change's own validation error), while the throwing errors describe the file itself.
    */
-  async readFileAtCommitIfExists(commitOid: GitOid, path: string): Promise<string | undefined> {
-    return (await this.readFileAtCommitWithOid(commitOid, path))?.text;
+  async readFileAtCommitIfExists(commitOid: GitOid, path: string, options?: WholeTextReadOptions)
+      : Promise<string | undefined> {
+    return (await this.readFileAtCommitWithOid(commitOid, path, options))?.text;
   }
 
   /**
@@ -1087,11 +1162,12 @@ export class WorkspaceGitCache {
    * which a later `fileOidAtCommit` on another commit compares equal iff the content is
    * byte-identical. Same rules and errors otherwise.
    */
-  async readFileAtCommitWithOid(commitOid: GitOid, path: string)
+  async readFileAtCommitWithOid(commitOid: GitOid, path: string, options?: WholeTextReadOptions)
       : Promise<{ text: string, oid: GitOid } | undefined> {
     let file = await this.openFileAtCommit(commitOid, path);
-    return file && { text: decodeBlobText(file.reader.read(0, file.reader.size), path),
-                     oid: file.oid };
+    if (file === undefined) return undefined;
+    if (options?.limited) assertWholeTextFits(file.reader, path);
+    return { text: decodeBlobText(file.reader.read(0, file.reader.size), path), oid: file.oid };
   }
 
   /**
@@ -1134,7 +1210,7 @@ export class WorkspaceGitCache {
    * comparison with a stamp from `readFileAtCommitWithOid` or `blobOid` -- at tree-walk cost.
    */
   async fileOidAtCommit(commitOid: GitOid, path: string): Promise<GitOid | undefined> {
-    let { entry } = await this.#resolveEntryAt(commitOid, path);
+    let { entry } = await this.#resolveEntryAt(commitOid, path, false);
     return entry?.mode === "100644" || entry?.mode === "100755" ? entry.oid : undefined;
   }
 
@@ -1171,19 +1247,18 @@ export class WorkspaceGitCache {
   // segment is absent, or an intermediate segment is absent or not a directory (absence takes
   // one shape so readFileAtCommitIfExists can report "no base text" uniformly).
   //
-  // This is the worktree base resolver, so a miss anywhere along the walk pulls eagerly
-  // (`eagerTree`): the first fault against a base commit brings the whole tree closure and
-  // every small blob in one round trip -- the same shape as the worktree-creation pull --
-  // rather than one gatekeeper round trip per path segment. Reads that follow hit locally.
-  async #resolveEntryAt(commitOid: GitOid, path: string)
+  // Content reads fault eagerly: the first miss brings the tree closure and small blobs in
+  // one round trip, as worktree creation does. Metadata-only OID lookups use exact-object
+  // pulls instead, leaving all blobs untouched.
+  async #resolveEntryAt(commitOid: GitOid, path: string, eagerTree = true)
       : Promise<{ tree: GitOid, entry: GitTreeEntry | undefined }> {
     let segments = splitTreePath(path);
     let name = segments.pop()!;
-    let commit = await this.ensureObject(commitOid, { type: "commit", eagerTree: true });
+    let commit = await this.ensureObject(commitOid, { type: "commit", eagerTree });
     let treeOid = parseGitCommitRefs(commit.payload, commitOid).tree;
     let referencedBy = commitOid;
     for (let segment of segments) {
-      let tree = await this.ensureObject(treeOid, { type: "tree", referencedBy, eagerTree: true });
+      let tree = await this.ensureObject(treeOid, { type: "tree", referencedBy, eagerTree });
       let entry = parseGitTree(tree.payload, treeOid).find(e => e.name === segment);
       if (entry === undefined || entry.mode !== "40000") {
         return { tree: treeOid, entry: undefined };
@@ -1191,7 +1266,7 @@ export class WorkspaceGitCache {
       referencedBy = treeOid;
       treeOid = entry.oid;
     }
-    let tree = await this.ensureObject(treeOid, { type: "tree", referencedBy, eagerTree: true });
+    let tree = await this.ensureObject(treeOid, { type: "tree", referencedBy, eagerTree });
     return { tree: treeOid, entry: parseGitTree(tree.payload, treeOid).find(e => e.name === name) };
   }
 
@@ -1320,6 +1395,84 @@ export class WorkspaceGitCache {
   }
 
   /**
+   * A commit's whole tree, as readCommitTree() gives it, read only from objects this store holds:
+   * never pulls, so it never reaches a connection. Throws when the commit or a tree is missing or
+   * of another type.
+   */
+  readLocalCommitTree(commitOid: GitOid): TreeNode[] {
+    let walk = (treeOid: GitOid): TreeNode[] =>
+        parseGitTree(this.#requireHeld(treeOid, "tree"), treeOid).map(entry => {
+          let kind = MODE_KINDS[entry.mode];
+          return kind === "dir"
+              ? { name: entry.name, kind, children: walk(entry.oid) }
+              : { name: entry.name, kind };
+        });
+    return walk(parseGitCommitRefs(this.#requireHeld(commitOid, "commit"), commitOid).tree);
+  }
+
+  /**
+   * One file of a commit as text, as readFileAtCommitIfExists() reads it (undefined for a path
+   * naming nothing or a directory; a submodule or content that is not text throws its descriptive
+   * error; a file of any size is read whole), read only from objects this store holds: never
+   * pulls. A symlink throws without naming its target: the target is the link's content, and
+   * this reader serves a caller that returns none. The base resolver of a chat's worktree content
+   * when it is folded for a reader that must not reach a connection.
+   */
+  readLocalFileAtCommitIfExists(commitOid: GitOid, path: string): string | undefined {
+    let entry = this.#localEntryAt(commitOid, path);
+    if (entry === undefined || entry.mode === "40000") return undefined;
+    if (entry.mode === "160000") throw new Error(submoduleMessage(path, entry.oid));
+    if (entry.mode === "120000") throw new Error(`${path} is a symlink`);
+    return decodeBlobText(this.#requireHeld(entry.oid, "blob"), path);
+  }
+
+  /**
+   * The kind and oid of the entry at `path` in a commit's tree, undefined when the path names
+   * nothing, read only from objects this store holds: never pulls, and never reads a blob. What
+   * pathEntryAtCommit() gives for a path below the root; an empty path, which names the root
+   * there, is invalid here. Throws for an invalid path, and when the commit or a tree along the
+   * path is missing.
+   */
+  localPathEntryAtCommit(commitOid: GitOid, path: string)
+      : { kind: GitTreeEntryKind, oid: GitOid } | undefined {
+    let entry = this.#localEntryAt(commitOid, path);
+    return entry && { kind: MODE_KINDS[entry.mode], oid: entry.oid };
+  }
+
+  /**
+   * The paths that differ between two commits' trees, as changedFilePathsBetween() gives them,
+   * read only from objects this store holds: never pulls. Throws when a commit or a differing tree
+   * is missing.
+   */
+  async changedLocalFilePathsBetween(aCommit: GitOid, bCommit: GitOid): Promise<Set<string>> {
+    let out = new Set<string>();
+    if (aCommit === bCommit) return out;
+    let treeOf = (oid: GitOid) =>
+        parseGitCommitRefs(this.#requireHeld(oid, "commit"), oid).tree;
+    await this.#diffTrees(oid => ({ type: "tree", payload: this.#requireHeld(oid, "tree") }),
+                          treeOf(aCommit), aCommit, treeOf(bCommit), bCommit, "", out);
+    return out;
+  }
+
+  // The entry at `path` in a commit's tree, read only from objects this store holds; undefined
+  // when the path names nothing, or runs through something that is not a directory. Throws for an
+  // invalid path and when the commit or a tree along the path is missing.
+  #localEntryAt(commitOid: GitOid, path: string): GitTreeEntry | undefined {
+    let segments = splitTreePath(path);
+    let name = segments.pop()!;
+    let treeOid =
+        parseGitCommitRefs(this.#requireHeld(commitOid, "commit"), commitOid).tree;
+    let entryIn = (oid: GitOid, segment: string) =>
+        parseGitTree(this.#requireHeld(oid, "tree"), oid).find(e => e.name === segment);
+    for (let segment of segments) {
+      let dir = entryIn(treeOid, segment);
+      if (dir === undefined || dir.mode !== "40000") return undefined;
+      treeOid = dir.oid;
+    }
+    return entryIn(treeOid, name);
+  }
+
+  /**
    * The set of paths whose non-directory entry differs between two commits' trees (added,
    * removed, or changed in oid or mode), walking only differing subtrees and fault-pulling
    * whatever is missing. Blob content is never read. Symlink and gitlink entries are reported like files (callers render
@@ -1333,19 +1486,24 @@ export class WorkspaceGitCache {
       let commit = await this.ensureObject(oid, { type: "commit", eagerTree: true });
       return parseGitCommitRefs(commit.payload, oid).tree;
     };
-    await this.#diffTreesLazy(
+    await this.#diffTrees(
+        (oid, referencedBy) =>
+            this.ensureObject(oid, { type: "tree", referencedBy, eagerTree: true }),
         await treeOf(aCommit), aCommit, await treeOf(bCommit), bCommit, "", out);
     return out;
   }
 
   // Accumulates the differing non-directory paths of two trees (either may be absent) into
-  // `out`. `aRef`/`bRef` are the referencing objects for pull hints.
-  async #diffTreesLazy(aOid: GitOid | undefined, aRef: GitOid, bOid: GitOid | undefined,
-                       bRef: GitOid, prefix: string, out: Set<string>): Promise<void> {
+  // `out`, reading each tree through `readTree` alone. `aRef`/`bRef` are the referencing objects,
+  // which a reader that pulls takes as its hints.
+  async #diffTrees(
+      readTree: (oid: GitOid, referencedBy: GitOid) => PackableObject | Promise<PackableObject>,
+      aOid: GitOid | undefined, aRef: GitOid, bOid: GitOid | undefined, bRef: GitOid,
+      prefix: string, out: Set<string>): Promise<void> {
     if (aOid === bOid) return;
     let entriesOf = async (oid: GitOid | undefined, referencedBy: GitOid) => {
       if (oid === undefined) return new Map<string, GitTreeEntry>();
-      let tree = await this.ensureObject(oid, { type: "tree", referencedBy, eagerTree: true });
+      let tree = await readTree(oid, referencedBy);
       return new Map(parseGitTree(tree.payload, oid).map(entry => [entry.name, entry]));
     };
     let aEntries = await entriesOf(aOid, aRef);
@@ -1359,8 +1517,8 @@ export class WorkspaceGitCache {
       let bDir = b?.mode === "40000";
       if (aDir || bDir) {
         // Descend the tree side(s); a non-tree entry opposite a tree is one more difference.
-        await this.#diffTreesLazy(aDir ? a!.oid : undefined, aOid ?? aRef,
-                                  bDir ? b!.oid : undefined, bOid ?? bRef, `${path}/`, out);
+        await this.#diffTrees(readTree, aDir ? a!.oid : undefined, aOid ?? aRef,
+                              bDir ? b!.oid : undefined, bOid ?? bRef, `${path}/`, out);
         if ((a !== undefined && !aDir) || (b !== undefined && !bDir)) out.add(path);
       } else {
         out.add(path);
@@ -1471,7 +1629,11 @@ export class WorkspaceGitCache {
    */
   async readTextBlob(oid: GitOid, referencedBy: GitOid | undefined, path: string)
       : Promise<string> {
-    return decodeBlobText(await this.#ensureFileBlob(oid, referencedBy), path);
+    // Its callers are new reads (a binding's readFile, a diff, a replica's merge), never the
+    // replay of a saved change, so it refuses a file too large to hold as text, as `limited`.
+    let reader = await this.openBlob(oid, referencedBy);
+    assertWholeTextFits(reader, path);
+    return decodeBlobText(reader.read(0, reader.size), path);
   }
 
   /**
@@ -1982,6 +2144,27 @@ export function decodeBlobText(payload: Uint8Array, path: string): string {
   let text = blobText(payload);
   if (text === undefined) throw new UnreadableContentError(`${path} is not a text file`);
   return text;
+}
+
+/**
+ * Whether a blob is text by decodeBlobText's rules, checked a piece at a time rather than
+ * decoded whole, so that a file too large to hold as text can still be told from binary.
+ */
+export function isTextBlob(reader: BlobReader): boolean {
+  let decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  // Only a piece that fails to decode makes the blob binary; one that can't be read throws.
+  let decodes = (piece?: Uint8Array) => {
+    try {
+      decoder.decode(piece, { stream: piece !== undefined });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (let piece of reader.pieces()) {
+    if (piece.includes(0) || !decodes(piece)) return false;
+  }
+  return decodes();
 }
 
 /**
