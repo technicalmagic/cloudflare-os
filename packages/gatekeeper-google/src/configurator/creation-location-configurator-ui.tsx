@@ -49,10 +49,10 @@ const toItem = (node: DriveNode): ConfiguratorUIHierarchyItem => ({
 /**
  * Whether creating in `folder` needs CREATED_FILES_GRANT: a new folder does anywhere, and a file
  * outside My Drive. A host that does not say which type it creates (`accepted` absent) may be
- * creating a folder, so it is asked for there too.
+ * creating a folder, so it is asked for there too. A saved file is uploaded, which needs it anywhere.
  */
 const needsGrant = (folder: string, accepted: readonly string[] | undefined) =>
-  folder !== MY_DRIVE || accepted?.includes(FOLDER_PATTERN) !== false;
+  saving || folder !== MY_DRIVE || accepted?.includes(FOLDER_PATTERN) !== false;
 
 type Context = ConfiguratorUIRenderContext<CreationLocationConfiguratorRpc, CreationLocationConfiguratorValues>;
 type Note = { text: string; tone?: "error" };
@@ -60,6 +60,9 @@ type Note = { text: string; tone?: "error" };
 // Module state, as the runtime keeps none for a module.
 /** Whether the account holds CREATED_FILES_GRANT, once asked or given. */
 let canCreate: boolean | undefined;
+/** Whether the folder is for a file the user saves, not one an approval creates, once `ui` says so. */
+let saving = false;
+const verb = () => saving ? "save" : "create";
 let askedCanCreate = false;
 /** The grant listing the location shown needs (shared drives'), while the picker shows it could not. */
 let listingGrant: string | null = null;
@@ -75,18 +78,34 @@ const checkCanCreate = ({ ui, setValues }: Context) => {
     canCreate ??= held;
     setValues({});
   });
+  void ui.purpose().then(purpose => {
+    saving = purpose === "save";
+    setValues({});
+  }, () => {});
 };
 
 const ACCESS_POLL_MS = 2_000;
 const ACCESS_WAIT_MS = 3 * 60_000;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
+/** The poll {@link awaitCreationAccess} runs, which every Allow access click shares. */
+let polling: Promise<void> | undefined;
+/** When that poll gives up: ACCESS_WAIT_MS after the latest pop-up opened. */
+let pollDeadline = 0;
+
 /**
- * Polls for CREATED_FILES_GRANT for up to ACCESS_WAIT_MS, setting `canCreate` once it is held:
- * Workshop reports only that Google's consent pop-up opened, not what was answered in it.
+ * Polls for CREATED_FILES_GRANT until ACCESS_WAIT_MS after the latest call, setting `canCreate` once
+ * it is held: Workshop reports only that Google's consent pop-up opened, not what was answered in it.
+ * A call while it runs joins it and moves its deadline, since each poll spends the frame's request
+ * budget that browsing needs too.
  */
-const awaitCreationAccess = async (ui: Context["ui"]) => {
-  for (const deadline = Date.now() + ACCESS_WAIT_MS; canCreate !== true && Date.now() < deadline;) {
+const awaitCreationAccess = (ui: Context["ui"]) => {
+  pollDeadline = Date.now() + ACCESS_WAIT_MS;
+  return polling ??= pollCreationAccess(ui).finally(() => { polling = undefined; });
+};
+
+const pollCreationAccess = async (ui: Context["ui"]) => {
+  while (canCreate !== true && Date.now() < pollDeadline) {
     await sleep(ACCESS_POLL_MS);
     if (await ui.hasCreationAccess().catch(() => false)) canCreate = true;
   }
@@ -104,6 +123,9 @@ const allow = async ({ ensureResources, setValues, ui }: Context, grant: string)
   try {
     const held = await ensureResources([grant]);
     if (grant !== CREATED_FILES_GRANT) {
+      // The shared-drives consent also asks for full `drive`, which covers creating anywhere, and may
+      // be given after the last listing, so creation access is waited for too.
+      if (!held && canCreate === false) void awaitCreationAccess(ui).then(() => canCreate && setValues({}));
       return note(held ? "Access is allowed. Select Retry." : "Allow access in Google's window, then select Allow access again.");
     }
     if (held) canCreate = true;
@@ -136,13 +158,25 @@ export default {
     typeof folder === "string" && (!needsGrant(folder, accepted) || canCreate === true),
   // `creationFolderId` in creation.ts reads this back with `parseResourceUrl`.
   resourceUrl: ({ values: { folder } }) => {
-    if (!folder) throw new Error("Choose where to create it.");
+    if (!folder) throw new Error(`Choose where to ${verb()} it.`);
     return FOLDER_PATTERN.replace(":folderId", encodeURIComponent(folder.slice(folder.indexOf(":") + 1)));
   },
   render(context) {
     const { values: { folder = null, suggested }, setValues, ui, acceptedResourceUrlPatterns: accepted } = context;
+    // Notices come before the picker, since below the list they go unseen. The access notices,
+    // which Approve waits on, come last of them: only the last info notice is announced.
     return <Section>
-      <Field label="Where to create it">
+      {folder === suggested && folder !== MY_DRIVE && <Notice tone={folder === null ? "error" : undefined}>
+        {folder === null
+          ? "The agent suggested a place this Google account can't find or add files to. Choose where to create it."
+          : "The agent suggested this folder. Whoever it is shared with will see what is created in it."}
+      </Notice>}
+      {listingGrant && grantNotice(context, listingGrant, "Google will ask to let this app \"View and download all " +
+        "your Drive files\". It is used only to list your shared drives.")}
+      {folder && needsGrant(folder, accepted) && canCreate === false && grantNotice(context, CREATED_FILES_GRANT,
+        "Google will ask to let this app \"See, edit, create, and delete only the specific Google Drive files you " +
+        `use with this app". It is used only to put what you ${verb()} where you choose.`)}
+      <Field label={`Where to ${verb()} it`}>
         <HierarchyPicker
           name="folder"
           value={folder}
@@ -157,7 +191,7 @@ export default {
               setValues({});
             }
             return page.needsGrant
-              ? { items: [], unavailable: "Listing shared drives needs one more permission from Google. Allow it below, then select Retry." }
+              ? { items: [], unavailable: "Listing shared drives needs one more permission from Google. Allow it above, then select Retry." }
               : { items: page.nodes.map(toItem), nextCursor: page.nextCursor };
           }}
           loadItem={async id => {
@@ -169,16 +203,6 @@ export default {
           searchPlaceholder="Search all of Drive or paste a folder link…"
         />
       </Field>
-      {folder === suggested && folder !== MY_DRIVE && <Notice tone={folder === null ? "error" : undefined}>
-        {folder === null
-          ? "The agent suggested a place this Google account can't find or add files to. Choose where to create it."
-          : "The agent suggested this folder. Whoever it is shared with will see what is created in it."}
-      </Notice>}
-      {listingGrant && grantNotice(context, listingGrant, "Google will ask to let this app \"View and download all " +
-        "your Drive files\". It is used only to list your shared drives.")}
-      {folder && needsGrant(folder, accepted) && canCreate === false && grantNotice(context, CREATED_FILES_GRANT,
-        "Google will ask to let this app \"See, edit, create, and delete only the specific Google Drive files you " +
-        "use with this app\". It is used only to put what you create where you choose.")}
     </Section>;
   },
 } satisfies ConfiguratorUISpec<CreationLocationConfiguratorRpc, CreationLocationConfiguratorValues>;

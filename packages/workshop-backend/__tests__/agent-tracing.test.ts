@@ -20,6 +20,7 @@ interface OverseerInternals {
   ownerId: string;
   users: {
     idFromString(id: string): string;
+    idFromName(name: string): string;
     get(id: string): {
       getChatContext(): Promise<{ profile: AiChatAuthorInfo, aiModel: AiModel }>;
       getCloudflareGatekeeperAccount(): Promise<null>;
@@ -29,12 +30,13 @@ interface OverseerInternals {
     };
   };
   storage: {
-    chatMeta: { put(meta: AiChatMetadata): void };
+    chatMeta: { get(id: number): AiChatMetadata | undefined, put(meta: AiChatMetadata): void };
     chats: { put(message: AiChatMessage): void };
     gatekeepers: { put(record: object): void };
     actions: { list(): Iterable<ActionRecord>, put(record: ActionRecord): void };
     autoApproveTags: { put(record: AutoApproveTagRecord): void };
     chatNotifications: OverseerDurableObject["impl"]["storage"]["chatNotifications"];
+    nextChatSequences: OverseerDurableObject["impl"]["storage"]["nextChatSequences"];
   };
   nextChatSequence(chatId: number): number;
   commitAgentStep(...args: unknown[]): Promise<boolean>;
@@ -168,6 +170,7 @@ interface TurnOptions {
   usageLimited?: boolean;
   // Who starts the turn: the owner by default, or a gadget, as for a spawned agent.
   initiator?: AiChatAuthorInfo;
+  spawned?: boolean;
 }
 
 // Seeds a chat whose owner asked something, then starts a turn from a request that stays open
@@ -176,6 +179,7 @@ function startTurn(responses: (() => Response)[], {
   config = { provider: "anthropic", model: MODEL_ID, apiToken: "test-key", apiUrl: API_URL },
   usageLimited = false,
   initiator = OWNER,
+  spawned = false,
 }: TurnOptions = {}): Turn {
   let provider = stubProvider(responses);
   let notifications: [string, UserNotification][] = [];
@@ -191,6 +195,7 @@ function startTurn(responses: (() => Response)[], {
     impl.ownerId = OWNER_USER_ID;
     impl.users = {
       idFromString: (id: string) => id,
+      idFromName: () => OWNER_USER_ID,
       get: (userId: string) => ({
         getChatContext: async () => ({ profile: OWNER, aiModel: { profile: MODEL, config } }),
         getCloudflareGatekeeperAccount: async () => null,
@@ -202,6 +207,7 @@ function startTurn(responses: (() => Response)[], {
     impl.storage.chatMeta.put({
       id: CHAT_ID, title: "Chat", started: new Date(0), lastActive: new Date(0),
       activeAgent: MODEL,
+      ...(spawned ? {spawnerName: "Spawner"} : {}),
     });
     impl.storage.chats.put({
       chatId: CHAT_ID, sequence: impl.nextChatSequence(CHAT_ID), timestamp: new Date(0),
@@ -470,14 +476,36 @@ describe("turn notifications", () => {
     expect(turn.notifications).toEqual([notification(turn, "taskCompleted")]);
   });
 
-  it("does not tell anyone a spawned agent's turn completed", async () => {
+  it("records spawned completion eligibility so users can opt in", async () => {
     let turn = startTurn([reply], {
       initiator: { type: "gadget", id: "spawner", name: "Spawner" },
+      spawned: true,
+    });
+    await turn.requested;
+    await inOverseer(turn.workspace, impl => {
+      impl.storage.nextChatSequences.put({...impl.storage.nextChatSequences.get(CHAT_ID)!, notificationParticipants: []});
     });
     turn.release();
 
     await turn.session;
+    expect(turn.notifications).toEqual([notification(turn, "taskCompleted")]);
+  });
+
+  it("keeps legacy spawned callback completions silent", async () => {
+    let turn = startTurn([reply], {
+      initiator: { type: "gadget", id: "spawner", name: "Spawner" },
+      spawned: true,
+    });
+    turn.release();
+    await turn.session;
     expect(turn.notifications).toEqual([]);
+  });
+
+  it("records completion eligibility for a later user turn in a spawned chat", async () => {
+    let turn = startTurn([reply], {spawned: true});
+    turn.release();
+    await turn.session;
+    expect(turn.notifications).toEqual([notification(turn, "taskCompleted")]);
   });
 
   it("sends nothing for a turn that failed", async () => {
@@ -492,13 +520,14 @@ describe("turn notifications", () => {
 
   // The agent submits an action that waits for the user's decision while its step runs; the user
   // decides (or not) during the step, or once it is over and persisting.
-  it.each([
+  it.each(([
     { state: "pending", when: "during its step", kind: "permissionRequested" },
     { state: "rejected", when: "during its step", kind: "taskCompleted" },
     { state: "rejected", when: "as its step persists", kind: "taskCompleted" },
-  ] as const)("sends $kind when the awaited action is $state $when",
-      async ({ state, when, kind }) => {
-    let turn = startTurn([reply]);
+  ] as const).flatMap(test => [false, true].map(spawned => ({...test, spawned}))))(
+      "handles $kind when the awaited action is $state $when (spawned: $spawned)",
+      async ({ state, when, kind, spawned }) => {
+    let turn = startTurn([reply], {spawned});
     await turn.requested;
     await inOverseer(turn.workspace, async impl => {
       impl.storage.gatekeepers.put({
@@ -528,5 +557,57 @@ describe("turn notifications", () => {
 
     await turn.session;
     expect(turn.notifications).toEqual([notification(turn, kind)]);
+  });
+});
+
+describe("whether a chat's last turn failed", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  let reply = () => anthropicResponse([{ type: "text", text: "Done." }], "end_turn",
+      { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 });
+  let lastTurnFailed = async (turn: Turn) => {
+    let failed: true | undefined;
+    await inOverseer(turn.workspace, impl => {
+      failed = impl.storage.chatMeta.get(CHAT_ID)?.lastTurnFailed;
+    });
+    return failed;
+  };
+
+  it("is said once a turn fails, and no longer once the next starts", async () => {
+    let turn = startTurn([() => Response.json(
+        { type: "error", error: { type: "invalid_request_error", message: "bad" } },
+        { status: 400 })]);
+    turn.release();
+    await turn.session;
+    expect(await lastTurnFailed(turn)).toBe(true);
+
+    stubProvider([reply]).release();
+    await inOverseer(turn.workspace, async impl => {
+      impl.startAgent(CHAT_ID, { profile: MODEL, config: {
+        provider: "anthropic", model: MODEL_ID, apiToken: "test-key", apiUrl: API_URL,
+      } }, OWNER, INITIATOR_USER_ID);
+      expect(impl.storage.chatMeta.get(CHAT_ID)?.lastTurnFailed).toBeUndefined();
+      await impl.waitForAllAgentsToComplete();
+    });
+    expect(await lastTurnFailed(turn)).toBeUndefined();
+  });
+
+  it("is said of a turn the usage limit blocks", async () => {
+    let turn = startTurn([], { usageLimited: true });
+    await turn.session;
+    expect(await lastTurnFailed(turn)).toBe(true);
+  });
+
+  it("is not said of a turn that succeeded or that the user stopped", async () => {
+    let done = startTurn([reply]);
+    done.release();
+    await done.session;
+    expect(await lastTurnFailed(done)).toBeUndefined();
+
+    let stopped = startTurn([reply]);
+    await stopped.requested;
+    await inOverseer(stopped.workspace, impl => impl.cancelAgent(CHAT_ID));
+    await stopped.session;
+    expect(await lastTurnFailed(stopped)).toBeUndefined();
   });
 });

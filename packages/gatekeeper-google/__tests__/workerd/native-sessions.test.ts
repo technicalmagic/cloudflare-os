@@ -1,5 +1,7 @@
 import { env } from "cloudflare:test";
 import { RpcStub, RpcTarget } from "cloudflare:workers";
+import type { JournalEntry } from "@gadgets/gatekeeper-kit/actions";
+import type { PdfRendering } from "@gadgets/pdf-renderer/api";
 import type {
   ActionDescription, ApprovalQueue, GitCache, HookController, HookDescription,
   ObservationDescription,
@@ -7,25 +9,36 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GoogleDocsApi } from "../../src/docs-api";
 import { DriveApi } from "../../src/drive-api";
-import type { DriveQueue } from "../../src/drive-actions";
+import type { DriveAction, DriveQueue } from "../../src/drive-actions";
+import type { DriveDocEdits, DriveEdit } from "../../src/drive-editors";
 import { FILE_READ_IDLE_MS } from "../../src/drive-file-read";
 import type { DriveBindingScope } from "../../src/drive-session";
-import type { PdfConverter } from "../../src/drive-pdf";
+import {
+  pdfToText, TranscriptionRefusal, type PdfConverter, type PdfRangeReader,
+} from "../../src/drive-pdf";
 import { GoogleDriveSessionImpl } from "../../src/google";
 import type {
-  DriveComment, DrivePdfText, DriveSessionSearchQuery, GoogleDriveFolderSession,
+  DriveComment, DrivePdfText, DriveSessionSearchQuery,
+  GoogleDriveFolderSession,
 } from "../../src/drive-types";
 import {
   DRIVE_WRITES_GRANT, GOOGLE_DRIVE_RESOURCE, type DriveAccessLevel,
 } from "../../src/resources";
+import type { PngLayout } from "../../src/pdf-images";
+import { pngFromDeflated, pngFromSamples } from "../../src/pdf-png";
 import { GoogleSheetsApi } from "../../src/sheets-api";
 import type { GoogleSpreadsheetSession } from "../../src/sheets-types";
 import { GoogleSlidesApi } from "../../src/slides-api";
 import type { GooglePresentationSession } from "../../src/slides-types";
 import { buildTab } from "../doc-fixture";
+import { docsGetResponse } from "../docs-fields";
 import { DRIVE_DOCS_KINDS, DRIVE_SHEETS_KINDS, DRIVE_SLIDES_KINDS } from "../drive-edit-kinds";
+import { faxMarks, imagePdf } from "../pdf-fixture";
 import { formatSheet } from "../sheets-fixture";
 import { presentation, shape, SIMPLE_LIGHT, slide, text } from "../slides-fixture";
+import {
+  eventResponse, fakeAi, markdownJson, sentImage, streamedResponse, tokenEvents,
+} from "../workers-ai-fixture";
 
 const DOC_MIME = "application/vnd.google-apps.document";
 const SHEET_MIME = "application/vnd.google-apps.spreadsheet";
@@ -68,9 +81,90 @@ function fakeConverter(onConvert?: () => void) {
       },
       cancel() { state.cancelled++; },
     }, { highWaterMark: 0 });
-    return { text: stream, hasText: true };
+    return { text: stream, hasText: true, transcribed: false, rereads: false };
   };
   return { converted, convert, state };
+}
+
+/**
+ * A converter standing for a scanned PDF. Asked to transcribe, its text is what it reads of the
+ * file, a page as each piece is pulled: bytes 4-6, then bytes 8-10. `beforePage` runs as a page
+ * is about to be read, once the page before it has been read whole.
+ */
+function scanConverter(beforePage?: (page: number) => void) {
+  const given: (PdfRangeReader | undefined)[] = [];
+  const convert: PdfConverter = async (pdf, readRange) => {
+    const fileSize = (await new Response(pdf).arrayBuffer()).byteLength;
+    given.push(readRange);
+    let page = 0;
+    const pages = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (!readRange || page === 2) return controller.close();
+        page++;
+        beforePage?.(page);
+        const image = await readRange({ page, offset: page * 4, length: 3, fileSize });
+        controller.enqueue(new Uint8Array(await new Response(image).arrayBuffer()));
+      },
+    }, { highWaterMark: 0 });
+    return { text: pages, hasText: false, transcribed: readRange !== undefined, rereads: readRange !== undefined };
+  };
+  return { convert, given };
+}
+
+const UNTRANSCRIBABLE = "The PDF has no text of its own, and it is encrypted, so it cannot be transcribed.";
+
+/** A converter standing for a scanned PDF that cannot be transcribed: it reads the file, then says so. */
+const refusingConverter: PdfConverter = async pdf => {
+  await new Response(pdf).arrayBuffer();
+  throw new TranscriptionRefusal(UNTRANSCRIBABLE);
+};
+
+/**
+ * A download's answer to `range`: those bytes of `bytes` as a 206 that says the file is `total`
+ * bytes long, or the whole file to none.
+ */
+function rangedDownload(
+  range: string | null, total = PDF_BYTES.byteLength, bytes: Uint8Array = PDF_BYTES,
+): Response {
+  const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range ?? "")?.map(Number) ?? [];
+  if (start === undefined) return new Response(bytes, { headers: { "Content-Type": PDF_MIME } });
+  return new Response(bytes.slice(start, end! + 1), {
+    status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${total}` },
+  });
+}
+
+/** What Workers AI's conversion answers for a PDF with no text of its own. */
+const SCANNED_MARKDOWN = "# file.pdf\n## Contents\n### Page 1\n\n\n";
+/** What it answers for a PDF whose first page has no text and whose second has some. */
+const MIXED_MARKDOWN = "# file.pdf\n## Contents\n### Page 1\n\n\n\n\n### Page 2\nAppendix of the ledger\n\n";
+/** What it answers for a PDF whose pages all have text. */
+const TEXT_MARKDOWN = "# file.pdf\n## Contents\n### Page 1\nCover of the ledger\n\n\n\n### Page 2\nAppendix of the ledger\n\n";
+/** What the fake model reads on every image it is sent. */
+const MODEL_TEXT = "Harbour Ledger";
+/** A one-page scan stored as fax, which is rendered to be read. */
+const FAX_SCAN = imagePdf([faxMarks()]).bytes;
+/** The range a rendered PDF is read by: all of {@link FAX_SCAN}. */
+const FAX_RANGE = `bytes=0-${FAX_SCAN.byteLength - 1}`;
+const WHOLE_READ = "Read Drive file pdf-1 whole, to render its pages and transcribe them.";
+
+/**
+ * A converter over the real `pdfToText()` and the pool's renderer Worker, by its binding: only
+ * the model is a fake, which converts every PDF to `markdown`, with no text in it unless given,
+ * and reads {@link MODEL_TEXT} on every image. `onRequest` is told of each request the model was
+ * sent, once it has been read whole.
+ */
+function renderingConverter(onRequest?: (kind: "conversion" | "model") => void, markdown = SCANNED_MARKDOWN) {
+  const { ai, sent } = fakeAi(request => {
+    const conversion = request.url.includes("markdown");
+    onRequest?.(conversion ? "conversion" : "model");
+    return conversion
+      ? streamedResponse(markdownJson(markdown), 64) : eventResponse(tokenEvents([MODEL_TEXT]));
+  });
+  const renderer = env.PDF_RENDERER as unknown as PdfRendering;
+  const convert: PdfConverter = (pdf, readRange) => pdfToText(ai, undefined, pdf, readRange, renderer);
+  /** The images the model was sent. */
+  const images = () => sent.filter(request => !request.url.includes("markdown")).map(sentImage);
+  return { convert, images };
 }
 
 /** Reads a PDF read's text stream, as returned over RPC, to the end. */
@@ -105,8 +199,10 @@ let providerUrls: string[];
 let providerTabs: unknown[];
 /** Absent for a document the caller cannot edit, as Google returns it. */
 let providerRevision: string | undefined;
-/** What a file download answers. */
-let providerDownload: () => Response;
+/** What a file download answers, given its `Range` header. */
+let providerDownload: (range: string | null) => Response;
+/** The `Range` of each download {@link installProvider} served, in order. */
+let providerRanges: (string | null)[];
 
 async function getAccessToken(): Promise<string> {
   return "access-token";
@@ -114,15 +210,26 @@ async function getAccessToken(): Promise<string> {
 
 class TestApprovalQueue extends RpcTarget implements ApprovalQueue {
   readonly observations: ObservationDescription[] = [];
-  /** Titles this queue refuses to authorize. */
+  /** Titles, or whole descriptions, this queue refuses to authorize. */
   readonly refuse = new Set<string>();
   /** Titles whose authorization waits for the promise mapped to them. */
   readonly holds = new Map<string, Promise<void>>();
+  /** Whether every stub of this queue has been disposed. */
+  released = false;
+  /** Told each observation as it is authorized, for a test that orders them among other things. */
+  onAuthorized?: (description: ObservationDescription) => void;
+
+  [Symbol.dispose](): void {
+    this.released = true;
+  }
 
   async authorizeObservation(description: ObservationDescription): Promise<void> {
     await this.holds.get(description.title);
-    if (this.refuse.has(description.title)) throw new Error("Observation refused");
+    if (this.refuse.has(description.title) || this.refuse.has(description.description)) {
+      throw new Error("Observation refused");
+    }
     this.observations.push(description);
+    this.onAuthorized?.(description);
   }
 
   async getGitCache(): Promise<GitCache> {
@@ -150,6 +257,11 @@ class TestApprovalQueue extends RpcTarget implements ApprovalQueue {
   async getExecutionId(): Promise<string | undefined> {
     return undefined;
   }
+  // No test here fetches through the session's caller's policy.
+  async getFetcher(): Promise<Fetcher> {
+    throw new Error("getFetcher() is not supported by this fake queue.");
+  }
+
 }
 
 function providerFile(id: string, mimeType: string) {
@@ -221,14 +333,17 @@ function installProvider(tabs: unknown[] = [docTab("solo", "Solo", "")]) {
   providerDownload = () => new Response(PDF_BYTES, {
     headers: { "Content-Type": PDF_MIME, "Content-Length": String(PDF_BYTES.byteLength) },
   });
-  vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+  providerRanges = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     urls.push(url.toString());
     if (url.hostname === "www.googleapis.com" && url.pathname.endsWith("/drive/v3/files")) {
       return Response.json({ files: [providerFile("doc-1", DOC_MIME)] });
     }
     if (url.hostname === "www.googleapis.com" && isDownload(url.toString())) {
-      return providerDownload();
+      const range = new Headers(init?.headers).get("Range");
+      providerRanges.push(range);
+      return providerDownload(range);
     }
     if (url.hostname === "www.googleapis.com" && url.pathname.includes("/drive/v3/files/")) {
       const id = decodeURIComponent(url.pathname.split("/").at(-1)!);
@@ -237,7 +352,7 @@ function installProvider(tabs: unknown[] = [docTab("solo", "Solo", "")]) {
       return Response.json(providerFile(id, mimeType));
     }
     if (url.hostname === "docs.googleapis.com") {
-      return Response.json({
+      return docsGetResponse(url, new Headers(init?.headers), {
         documentId: "doc-1",
         title: "Quarterly plan",
         ...providerRevision === undefined ? {} : { revisionId: providerRevision },
@@ -263,9 +378,20 @@ const NO_COMMENTS: DriveQueue = {
   access: "read",
   writeRefusal: async () => "Unexpected comment write",
   actor: async () => { throw new Error("Unexpected identity read"); },
+  useStoredToken: async () => { throw new Error("Unexpected token reload"); },
   submit: async () => { throw new Error("Unexpected comment submission"); },
   undecided: read => read([]),
   waiting: read => read([]),
+  queued: () => [],
+  madeFile: () => undefined,
+  attempted: () => false,
+  uploads: {
+    capture: async () => { throw new Error("Unexpected upload"); },
+    captureStream: async () => { throw new Error("Unexpected upload"); },
+    readStream: async () => { throw new Error("Unexpected upload"); },
+    delete: () => {},
+    release: () => {},
+  },
 };
 
 /** The refusal of a write on a read-only folder or file binding, which ends with the URL to request. */
@@ -303,6 +429,7 @@ const PENDING_DECIDED = "That pending ID names no comment waiting for approval. 
 
 function newSession(
   convertPdf?: PdfConverter, scope: DriveBindingScope = { kind: "account" },
+  writes: DriveQueue = NO_COMMENTS,
 ) {
   const queue = new TestApprovalQueue();
   const queueStub: RpcStub<ApprovalQueue> = new RpcStub(queue);
@@ -316,9 +443,32 @@ function newSession(
       convertPdf,
       scope,
       queueStub,
-      NO_COMMENTS,
+      writes,
       undefined,
     )),
+  };
+}
+
+/**
+ * A Drive session called as it is, not over RPC, which reads a stream one piece ahead of whoever
+ * holds it: for a test of what happens only once a text is read.
+ */
+function directSession(convertPdf: PdfConverter) {
+  const queue = new TestApprovalQueue();
+  const queueStub: RpcStub<ApprovalQueue> = new RpcStub(queue);
+  return {
+    queue,
+    session: new GoogleDriveSessionImpl(
+      new DriveApi(getAccessToken),
+      new GoogleDocsApi(getAccessToken),
+      new GoogleSheetsApi(getAccessToken),
+      new GoogleSlidesApi(getAccessToken),
+      convertPdf,
+      { kind: "account" },
+      queueStub,
+      NO_COMMENTS,
+      undefined,
+    ),
   };
 }
 
@@ -545,6 +695,7 @@ describe("Drive PDF reads", () => {
     const converted = { cancelled: false };
     const convert: PdfConverter = async () => ({
       text: new ReadableStream({ cancel() { converted.cancelled = true; } }), hasText: true,
+      transcribed: false, rereads: false,
     });
     const { queue, session } = newSession(convert);
     using owned = session;
@@ -555,19 +706,598 @@ describe("Drive PDF reads", () => {
     expect(converted.cancelled).toBe(true);
     expect(download.cancelled).toBe(true);
   });
+
+  it("refuses text converted from a download that was let go while more of it was waited for", async () => {
+    const download = { cancelled: false };
+    providerDownload = () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(PDF_BYTES); },
+      cancel() { download.cancelled = true; },
+    }));
+    // A conversion that answers on the file's first bytes, and lets the rest go while a read of
+    // it is waiting: that read then ends as one of a download that had ended does.
+    const convert: PdfConverter = async pdf => {
+      const reader = pdf.getReader();
+      await reader.read();
+      const waiting = reader.read();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      await reader.cancel();
+      expect(await waiting).toEqual({ done: true, value: undefined });
+      return { text: new ReadableStream(), hasText: true, transcribed: false, rereads: false };
+    };
+    const { queue, session } = newSession(convert);
+    using owned = session;
+
+    await expect(Promise.resolve(owned.readPdf("pdf-1")))
+      .rejects.toThrow("Google Drive's file could not be converted from PDF.");
+    expect(queue.observations.map(o => o.title)).toEqual(["Open PDF from Google Drive"]);
+    expect(download.cancelled).toBe(true);
+  });
+
+  it("gives the converter the means to read the file again without being asked to, and takes no option", async () => {
+    providerDownload = rangedDownload;
+    const converter = scanConverter();
+    using session = newSession(converter.convert).session;
+
+    const result = await session.readPdf("pdf-1");
+    expect(result).toMatchObject({ hasText: false, transcribed: true });
+    expect(converter.given).toEqual([expect.any(Function)]);
+    await result.text.cancel();
+
+    // Nothing but the file's ID is taken: a second argument is refused at the RPC boundary.
+    const withOption = session.readPdf as unknown as (fileId: string, options: object) => Promise<DrivePdfText>;
+    await expect(Promise.resolve(withOption.call(session, "pdf-1", { ocr: false }))).rejects.toThrow();
+    expect(converter.given).toHaveLength(1);
+  });
+
+  it("reads a scan as a PDF without text, holding no queue, under a converter that reads nothing again", async () => {
+    // What pdfConverter() gives where the deployment sets PDF_OCR=false: the means to read the
+    // file again are dropped before the conversion.
+    const converter = scanConverter();
+    const convert: PdfConverter = pdf => converter.convert(pdf);
+    const { queue, session } = newSession(convert);
+
+    const result = await session.readPdf("pdf-1");
+    expect(Object.keys(result).toSorted()).toEqual(["hasText", "text", "transcribed"]);
+    expect(result.transcribed).toBe(false);
+    expect(await readText(result)).toEqual({ text: "", hasText: false });
+    expect(converter.given).toEqual([undefined]);
+    expect(providerRanges).toEqual([null]);
+    session[Symbol.dispose]();
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it("reads each page image as a content read of its own, as the text is read", async () => {
+    providerDownload = rangedDownload;
+    const converter = scanConverter();
+    const { queue, session } = newSession(converter.convert);
+    using owned = session;
+
+    const result = await owned.readPdf("pdf-1");
+    expect(result).toMatchObject({ hasText: false, transcribed: true });
+    // RPC reads one piece ahead, so the first page is asked for; the second is not until the
+    // text is read, however long that takes.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(providerRanges).toEqual([null, "bytes=4-6"]);
+    expect(await new Response(result.text).text()).toBe("-1.\n1 ");
+    expect(providerRanges).toEqual([null, "bytes=4-6", "bytes=8-10"]);
+    expect(queue.observations.map(({ title, description, subresources }) =>
+      ({ title, description, subresources })).slice(1)).toEqual([
+      {
+        title: "Read PDF from Google Drive",
+        description: "Read the text of Drive file pdf-1.",
+        subresources: ["drive/content/pdf-1"],
+      },
+      {
+        title: "Read PDF from Google Drive",
+        description: "Read page image 1 of Drive file pdf-1, to transcribe it.",
+        subresources: ["drive/content/pdf-1"],
+      },
+      {
+        title: "Read PDF from Google Drive",
+        description: "Read page image 2 of Drive file pdf-1, to transcribe it.",
+        subresources: ["drive/content/pdf-1"],
+      },
+    ]);
+  });
+
+  it("authorizes a refusal to transcribe as it does the text, for what it says of the file", async () => {
+    const allowed = newSession(refusingConverter);
+    using owned = allowed.session;
+    await expect(Promise.resolve(owned.readPdf("pdf-1"))).rejects.toThrow(UNTRANSCRIBABLE);
+    expect(allowed.queue.observations.map(o => [o.description, o.subresources])).toEqual([
+      ["Check current metadata for Drive file pdf-1 and open it as a PDF.", ["drive/file/pdf-1"]],
+      ["Read the text of Drive file pdf-1.", ["drive/content/pdf-1"]],
+    ]);
+    owned[Symbol.dispose]();
+    await vi.waitFor(() => expect(allowed.queue.released).toBe(true));
+
+    // An observer who may see the file but not download it learns nothing of what is in it.
+    const refused = newSession(refusingConverter);
+    using other = refused.session;
+    refused.queue.refuse.add("Read the text of Drive file pdf-1.");
+    await expect(Promise.resolve(other.readPdf("pdf-1"))).rejects.toThrow("Observation refused");
+  });
+
+  it("keeps a transcription reading after its session is disposed, holding a queue until it ends", async () => {
+    providerDownload = rangedDownload;
+    const { queue, session } = newSession(scanConverter().convert);
+    const result = await session.readPdf("pdf-1");
+    session[Symbol.dispose]();
+
+    expect(await new Response(result.text).text()).toBe("-1.\n1 ");
+    expect(queue.observations.map(o => o.description).slice(-2)).toEqual([
+      "Read page image 1 of Drive file pdf-1, to transcribe it.",
+      "Read page image 2 of Drive file pdf-1, to transcribe it.",
+    ]);
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it.each([
+    ["cancelled", async (text: ReadableStream<Uint8Array>) => text.cancel()],
+    ["refused a page", async (text: ReadableStream<Uint8Array>) => {
+      await expect(new Response(text).text()).rejects.toThrow();
+    }],
+  ])("lets go of a transcription's queue when it is %s", async (label, end) => {
+    providerDownload = rangedDownload;
+    const { queue, session } = newSession(scanConverter().convert);
+    if (label !== "cancelled") queue.refuse.add("Read page image 2 of Drive file pdf-1, to transcribe it.");
+    const result = await session.readPdf("pdf-1");
+    session[Symbol.dispose]();
+    // The session's own stub is gone by now; the text's keeps the queue.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(queue.released).toBe(false);
+
+    await end(result.text);
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it("holds no queue for a PDF that is not transcribed, or whose read fails", async () => {
+    providerDownload = rangedDownload;
+    const text = newSession(fakeConverter().convert);
+    const converted = await text.session.readPdf("pdf-1");
+    expect(converted.transcribed).toBe(false);
+    text.session[Symbol.dispose]();
+    await vi.waitFor(() => expect(text.queue.released).toBe(true));
+    await converted.text.cancel();
+
+    const refused = newSession(scanConverter().convert);
+    refused.queue.refuse.add("Read the text of Drive file pdf-1.");
+    await expect(Promise.resolve(refused.session.readPdf("pdf-1"))).rejects.toThrow();
+    refused.session[Symbol.dispose]();
+    await vi.waitFor(() => expect(refused.queue.released).toBe(true));
+  });
+
+  it("fails the text when a page image's read is not authorized, releasing its download", async () => {
+    const download = { cancelled: 0 };
+    providerDownload = range => range !== "bytes=8-10" ? rangedDownload(range) : new Response(
+      new ReadableStream({ cancel() { download.cancelled++; } }),
+      { status: 206, headers: { "Content-Range": `bytes 8-10/${PDF_BYTES.byteLength}` } });
+    const converter = scanConverter();
+    const { queue, session } = newSession(converter.convert);
+    using owned = session;
+    queue.refuse.add("Read page image 2 of Drive file pdf-1, to transcribe it.");
+
+    const result = await owned.readPdf("pdf-1");
+    const reader = result.text.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("-1.");
+    await expect(reader.read()).rejects.toThrow();
+    expect(download.cancelled).toBe(1);
+    expect(queue.observations.map(o => o.description)).not.toContain(
+      "Read page image 2 of Drive file pdf-1, to transcribe it.");
+  });
+
+  it("fails the text when the file is no longer the size it was converted at", async () => {
+    providerDownload = range => rangedDownload(range, PDF_BYTES.byteLength + 1);
+    const converter = scanConverter();
+    const { queue, session } = newSession(converter.convert);
+    using owned = session;
+
+    const result = await owned.readPdf("pdf-1");
+    await expect(new Response(result.text).text()).rejects.toThrow();
+    expect(queue.observations.map(o => o.description)).not.toContain(
+      "Read page image 1 of Drive file pdf-1, to transcribe it.");
+  });
+
+  it("returns the three fields a PDF read has, and keeps a queue for any text whose reading reads the file again", async () => {
+    providerDownload = rangedDownload;
+    // A text that is the document's own and reads the file again all the same.
+    const reread = { asked: 0 };
+    const convert: PdfConverter = async (pdf, readRange) => {
+      const fileSize = (await new Response(pdf).arrayBuffer()).byteLength;
+      const own = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!readRange || reread.asked++ > 0) return controller.close();
+          const part = await readRange({ offset: 0, length: fileSize, fileSize });
+          controller.enqueue(new Uint8Array(await new Response(part).arrayBuffer()));
+        },
+      }, { highWaterMark: 0 });
+      return { text: own, hasText: true, transcribed: false, rereads: readRange !== undefined };
+    };
+    const { queue, session } = directSession(convert);
+
+    const result = await session.readPdf("pdf-1");
+    expect(Object.keys(result).toSorted()).toEqual(["hasText", "text", "transcribed"]);
+    expect(result).toMatchObject({ hasText: true, transcribed: false });
+    session[Symbol.dispose]();
+    // The session's own stub is gone by now; the text's keeps the queue.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(queue.released).toBe(false);
+
+    expect(await new Response(result.text).text()).toBe(new TextDecoder().decode(PDF_BYTES));
+    expect(queue.observations.map(o => o.description).at(-1)).toBe(
+      "Read Drive file pdf-1 whole, to render its pages and transcribe them.");
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it("renders a scanned PDF in the renderer Worker, reading it whole as a content read of its own once the text is read", async () => {
+    const events: string[] = [];
+    providerDownload = range => {
+      events.push(`download ${range ?? "whole"}`);
+      return rangedDownload(range, FAX_SCAN.byteLength, FAX_SCAN);
+    };
+    const converter = renderingConverter(kind => events.push(kind));
+    const { queue, session } = directSession(converter.convert);
+    queue.onAuthorized = ({ description }) => events.push(description);
+
+    const result = await session.readPdf("pdf-1");
+    session[Symbol.dispose]();
+    expect(result).toMatchObject({ hasText: false, transcribed: true });
+    // Nothing more is read, authorized or sent until the text is read.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const converted = [
+      "Check current metadata for Drive file pdf-1 and open it as a PDF.", "download whole", "conversion",
+      "Read the text of Drive file pdf-1.",
+    ];
+    expect(events).toEqual(converted);
+    expect(queue.released).toBe(false);
+
+    // The page is cut into bands, and the model reads the same on each.
+    const transcript = await new Response(result.text).text();
+    const bands = converter.images().length;
+    expect(bands).toBeGreaterThan(1);
+    expect(transcript).toBe(`### Page 1\n${Array.from({ length: bands }, () => MODEL_TEXT).join("\n")}`);
+    expect(events.slice(converted.length)).toEqual([
+      `download ${FAX_RANGE}`, WHOLE_READ, ...Array.from({ length: bands }, () => "model"),
+    ]);
+    expect(queue.observations.map(({ title, description, subresources }) =>
+      ({ title, description, subresources })).at(-1)).toEqual({
+      title: "Read PDF from Google Drive", description: WHOLE_READ, subresources: ["drive/content/pdf-1"],
+    });
+    for (const { mimeType, bytes } of converter.images()) {
+      expect(mimeType).toBe("image/png");
+      // Every band is as wide as a US Letter page drawn at 150 pixels an inch.
+      expect(new DataView(bytes.buffer).getUint32(16)).toBe(1275);
+    }
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it("renders a scanned PDF read over RPC, and lets its queue go at the text's end", async () => {
+    providerDownload = range => rangedDownload(range, FAX_SCAN.byteLength, FAX_SCAN);
+    const converter = renderingConverter();
+    const { queue, session } = newSession(converter.convert);
+
+    const result = await session.readPdf("pdf-1");
+    session[Symbol.dispose]();
+    expect(Object.keys(result).toSorted()).toEqual(["hasText", "text", "transcribed"]);
+    const transcript = await new Response(result.text).text();
+    expect(transcript).toBe(`### Page 1\n${Array.from({ length: converter.images().length }, () => MODEL_TEXT).join("\n")}`);
+    expect(providerRanges).toEqual([null, FAX_RANGE]);
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it("lets go of a rendered text's queue when it is cancelled, unread or partway", async () => {
+    providerDownload = range => rangedDownload(range, FAX_SCAN.byteLength, FAX_SCAN);
+    const converter = renderingConverter();
+    const unread = directSession(converter.convert);
+    const first = await unread.session.readPdf("pdf-1");
+    unread.session[Symbol.dispose]();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(unread.queue.released).toBe(false);
+    await first.text.cancel();
+    await vi.waitFor(() => expect(unread.queue.released).toBe(true));
+    // The file was never read again.
+    expect(providerRanges).toEqual([null]);
+
+    // Cancelled while the file is being read into the renderer: the read that never ends is let go.
+    const download = { cancelled: 0, reached: () => {} };
+    const reached = new Promise<void>(resolve => { download.reached = resolve; });
+    providerDownload = range => range !== FAX_RANGE ? rangedDownload(range, FAX_SCAN.byteLength, FAX_SCAN)
+      : new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          download.reached();
+          controller.enqueue(FAX_SCAN.slice(0, 100));
+          return new Promise<void>(() => {});
+        },
+        cancel() { download.cancelled++; },
+      }, { highWaterMark: 0 }), {
+        status: 206, headers: { "Content-Range": `bytes 0-${FAX_SCAN.byteLength - 1}/${FAX_SCAN.byteLength}` },
+      });
+    const partway = directSession(converter.convert);
+    const second = await partway.session.readPdf("pdf-1");
+    partway.session[Symbol.dispose]();
+    const reader = second.text.getReader();
+    void reader.read().catch(() => undefined);
+    await reached;
+    await reader.cancel();
+    await vi.waitFor(() => expect(partway.queue.released).toBe(true));
+    await vi.waitFor(() => expect(download.cancelled).toBe(1));
+    expect(converter.images()).toEqual([]);
+  });
+
+  it("fails a rendered text when the file is no longer the size it was converted at, letting its queue go", async () => {
+    // The file has grown by the time it is read again.
+    providerDownload = range => rangedDownload(range, FAX_SCAN.byteLength + (range ? 1 : 0), FAX_SCAN);
+    const converter = renderingConverter();
+    const { queue, session } = directSession(converter.convert);
+
+    const result = await session.readPdf("pdf-1");
+    session[Symbol.dispose]();
+    await expect(new Response(result.text).text())
+      .rejects.toThrow("The Drive file changed while it was being read; read it again.");
+    expect(queue.observations.map(o => o.description)).not.toContain(WHOLE_READ);
+    expect(converter.images()).toEqual([]);
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it("reads a page without text into a PDF's own text from its image, once the text is read, holding a queue until it ends", async () => {
+    providerDownload = range => rangedDownload(range, FAX_SCAN.byteLength, FAX_SCAN);
+    const converter = renderingConverter(undefined, MIXED_MARKDOWN);
+    const { queue, session } = directSession(converter.convert);
+
+    const result = await session.readPdf("pdf-1");
+    session[Symbol.dispose]();
+    expect(Object.keys(result).toSorted()).toEqual(["hasText", "text", "transcribed"]);
+    expect(result).toMatchObject({ hasText: true, transcribed: false });
+    // The file is not read again, and the queue is kept, until the text is read.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(providerRanges).toEqual([null]);
+    expect(queue.released).toBe(false);
+
+    const transcript = await new Response(result.text).text();
+    const bands = converter.images().length;
+    expect(bands).toBeGreaterThan(1);
+    expect(transcript).toBe(
+      "### Page 1\n" +
+      "[This page has no text of its own: what follows was read from its image by a vision model, which can misread.]" +
+      `\n\n${Array.from({ length: bands }, () => MODEL_TEXT).join("\n")}\n\n### Page 2\nAppendix of the ledger\n\n`);
+    expect(providerRanges).toEqual([null, FAX_RANGE]);
+    expect(queue.observations.map(o => o.description).at(-1)).toBe(WHOLE_READ);
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+  });
+
+  it("keeps a queue for a PDF whose pages all have text until its text ends, and reads nothing of it again", async () => {
+    providerDownload = range => rangedDownload(range, FAX_SCAN.byteLength, FAX_SCAN);
+    const converter = renderingConverter(undefined, TEXT_MARKDOWN);
+    const { queue, session } = directSession(converter.convert);
+
+    const result = await session.readPdf("pdf-1");
+    expect(result).toMatchObject({ hasText: true, transcribed: false });
+    session[Symbol.dispose]();
+    // A page without text may yet come, so the text keeps the queue such a page is read under.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(queue.released).toBe(false);
+    expect(await new Response(result.text).text()).toBe(TEXT_MARKDOWN.slice("# file.pdf\n## Contents\n".length));
+    await vi.waitFor(() => expect(queue.released).toBe(true));
+    expect(providerRanges).toEqual([null]);
+    expect(converter.images()).toEqual([]);
+  });
+});
+
+// workerd's compression streams take every write at once and pass no cancel back through a pipe
+// that is waiting, neither of which is so of Node's, so what pngFromDeflated() does about them is
+// held here, where it runs on workerd.
+describe("a deflated page image wrapped as a PNG on workerd", () => {
+  const SIZE = { width: 1024, height: 4096 };
+  const PLAIN: PngLayout = { colorType: 0, bitDepth: 8, rowBytes: 1024, filtered: false };
+  /** Rows that are inflated to be given filter bytes, and rows that are passed on as they are. */
+  const LAYOUTS: [string, PngLayout][] = [["plain rows", PLAIN], ["rows with filter bytes", { ...PLAIN, filtered: true }]];
+
+  /** `SIZE`'s rows of samples that do not deflate, deflated. */
+  async function deflatedRows(): Promise<Uint8Array> {
+    const rows = new Uint8Array(SIZE.width * SIZE.height);
+    for (let i = 0, x = 88172645; i < rows.byteLength; i++) {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      rows[i] = x;
+    }
+    const deflated = new Blob([rows]).stream().pipeThrough(new CompressionStream("deflate"));
+    return new Uint8Array(await new Response(deflated).arrayBuffer());
+  }
+
+  /** `bytes` handed out 4 KiB at a time up to `stopAt`, then nothing more, counting what was taken. */
+  function counted(bytes: Uint8Array, stopAt = Infinity) {
+    const state = { taken: 0, ended: false, cancelled: false };
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (state.taken >= stopAt) return new Promise<void>(() => {});
+        if (state.taken >= bytes.byteLength) {
+          state.ended = true;
+          return controller.close();
+        }
+        controller.enqueue(bytes.slice(state.taken, state.taken + 4096));
+        state.taken += 4096;
+      },
+      cancel() { state.cancelled = true; },
+    }, { highWaterMark: 0 });
+    return { state, stream };
+  }
+
+  it.each(LAYOUTS)("reads its data only as the PNG is read, for %s", async (_label, layout) => {
+    const deflated = await deflatedRows();
+    const data = counted(deflated);
+    const reader = pngFromDeflated(data.stream, SIZE, layout, 64 << 20).getReader();
+    // The signature, the header and the first of the image data, then a pause as a slow upload makes.
+    for (let i = 0; i < 3; i++) await reader.read();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(data.state.ended).toBe(false);
+    expect(data.state.taken).toBeLessThan(deflated.byteLength / 4);
+
+    // Read to its end, it is the whole image.
+    let rest = 0;
+    for (let piece = await reader.read(); !piece.done; piece = await reader.read()) rest += piece.value.byteLength;
+    expect(data.state.ended).toBe(true);
+    expect(rest).toBeGreaterThan(deflated.byteLength * 0.9);
+  });
+
+  it.each(LAYOUTS)("cancels its data at once, even while that is waited for, for %s", async (_label, layout) => {
+    const data = counted(await deflatedRows(), 8192);
+    const reader = pngFromDeflated(data.stream, SIZE, layout, 64 << 20).getReader();
+    // Reads what the first of the data makes, up to a read that waits on the rest.
+    let waiting: Promise<ReadableStreamReadResult<Uint8Array>>;
+    for (;;) {
+      waiting = reader.read();
+      const pause = new Promise<"waited">(resolve => setTimeout(resolve, 50, "waited"));
+      if (await Promise.race([waiting, pause]) === "waited") break;
+    }
+    await reader.cancel(new Error("no longer wanted"));
+    expect(data.state.cancelled).toBe(true);
+    expect((await waiting).done).toBe(true);
+  });
+
+  // workerd's decompression fails on a byte past the data's end, or on an end that comes early,
+  // and gives nothing of what it was fed alongside.
+  it("takes plain rows that are whole, whatever a line end makes of the data after them", async () => {
+    const size = { width: 100, height: 400 };
+    const layout: PngLayout = { colorType: 0, bitDepth: 8, rowBytes: 100, filtered: false };
+    function followedBy(data: Uint8Array, ...more: number[]): Uint8Array {
+      const both = new Uint8Array(data.byteLength + more.length);
+      both.set(data);
+      both.set(more, data.byteLength);
+      return both;
+    }
+    /** The rows a PNG holds, inflated. */
+    async function pngRows(png: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+      const bytes = new Uint8Array(await new Response(png).arrayBuffer());
+      const view = new DataView(bytes.buffer);
+      const data: Uint8Array[] = [];
+      for (let at = 8; at < bytes.byteLength; at += 12 + view.getUint32(at)) {
+        const type = String.fromCharCode(...bytes.subarray(at + 4, at + 8));
+        if (type === "IDAT") data.push(bytes.subarray(at + 8, at + 8 + view.getUint32(at)));
+      }
+      const inflated = new Blob(data).stream().pipeThrough(new DecompressionStream("deflate"));
+      return new Uint8Array(await new Response(inflated).arrayBuffer());
+    }
+    // Samples that deflate, and ones that do not and so end right before the data's checksum.
+    const noise = (await deflatedRows()).subarray(1000, 41_000);
+    for (const samples of [Uint8Array.from({ length: 40_000 }, (_, i) => (i * i) % 251), noise]) {
+      const deflated = new Uint8Array(await new Response(
+        new Blob([samples]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer());
+      for (const data of [
+        // A length that counts the line end before "endstream" into the data.
+        followedBy(deflated, 10), followedBy(deflated, 13, 10),
+        // A length found by searching, where the data's own last bytes read as a line end.
+        deflated.subarray(0, -1), deflated.subarray(0, -2),
+      ]) {
+        const rows = await pngRows(pngFromDeflated(counted(data).stream, size, layout, 64 << 20));
+        expect(rows.byteLength).toBe(400 * 101);
+        for (let row = 0; row < 400; row += 17) {
+          expect(rows.subarray(row * 101, row * 101 + 101))
+            .toEqual(Uint8Array.of(0, ...samples.subarray(row * 100, row * 100 + 100)));
+        }
+      }
+    }
+  });
+});
+
+// A drawn band is deflated by workerd's own compression stream, which a Node test stands in for
+// with a stream of its own.
+describe("rows of samples wrapped as a PNG on workerd", () => {
+  const SIZE = { width: 1024, height: 2048 };
+  const GREY: PngLayout = { colorType: 0, bitDepth: 8, rowBytes: 1024, filtered: false };
+  /** Bytes of rows deflated in one step, and bytes of samples handed over at a time. */
+  const STEP = 256 * 1024, PIECE = 10_000;
+
+  /** Waits until `state` has stood still for a while: what was being fed in has all been. */
+  async function settled(state: { taken: number }) {
+    for (let before = -1; before !== state.taken;) {
+      before = state.taken;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  }
+
+  it("reads the samples a step at a time, and only as the PNG is read", async () => {
+    // Samples that do not deflate, so that every step of them makes image data to read.
+    const samples = new Uint8Array(SIZE.width * SIZE.height);
+    for (let i = 0, x = 88172645; i < samples.byteLength; i++) {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      samples[i] = x;
+    }
+    const state = { taken: 0 };
+    const source = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (state.taken >= samples.byteLength) return controller.close();
+        controller.enqueue(samples.slice(state.taken, state.taken + PIECE));
+        state.taken = Math.min(samples.byteLength, state.taken + PIECE);
+      },
+    }, { highWaterMark: 0 });
+    const reader = pngFromSamples(source, SIZE, GREY, 64 << 20).getReader();
+    // Nothing is read for a PNG nobody reads, nor for its signature and header.
+    await settled(state);
+    expect(state.taken).toBe(0);
+    const pieces = [(await reader.read()).value!, (await reader.read()).value!];
+    await settled(state);
+    expect(state.taken).toBe(0);
+    // The first of the image data takes one step of rows, with the piece of samples the step
+    // ended in, and no more follows while nothing is read.
+    pieces.push((await reader.read()).value!);
+    await settled(state);
+    expect(state.taken).toBeGreaterThan(STEP - PIECE);
+    expect(state.taken).toBeLessThanOrEqual(STEP + PIECE);
+    // From there on a read takes a step more at most.
+    for (;;) {
+      const before = state.taken;
+      const piece = await reader.read();
+      if (piece.done) break;
+      pieces.push(piece.value);
+      if (state.taken === before) continue;
+      await settled(state);
+      expect(state.taken - before).toBeLessThanOrEqual(STEP + PIECE);
+    }
+    expect(state.taken).toBe(samples.byteLength);
+
+    // Read to its end, it is the whole image: each row behind its filter byte.
+    const bytes = new Uint8Array(await new Blob(pieces).arrayBuffer());
+    const view = new DataView(bytes.buffer);
+    const data: Uint8Array[] = [];
+    for (let at = 8; at < bytes.byteLength; at += 12 + view.getUint32(at)) {
+      if (String.fromCharCode(...bytes.subarray(at + 4, at + 8)) === "IDAT") {
+        data.push(bytes.subarray(at + 8, at + 8 + view.getUint32(at)));
+      }
+    }
+    const rows = new Uint8Array(await new Response(
+      new Blob(data).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer());
+    expect(rows.byteLength).toBe(SIZE.height * 1025);
+    for (let row = 0; row < SIZE.height; row += 97) {
+      expect(rows.subarray(row * 1025, row * 1025 + 1025))
+        .toEqual(Uint8Array.of(0, ...samples.subarray(row * 1024, row * 1024 + 1024)));
+    }
+  });
 });
 
 describe("Drive file reads", () => {
   const CSV_BYTES = new TextEncoder().encode("region,amount\nEMEA,120\nAPAC,95\n");
+  /** What the copy of csv-1 holds once it is made, edited since. */
+  const COPY_BYTES = new TextEncoder().encode("region,amount\nEMEA,121\n");
+  /** What a waiting upload holds. */
+  const UPLOAD_BYTES = new TextEncoder().encode("region,amount\nLATAM,40\n");
   const FILE_ACCESS_MISSING =
     "This Google account was connected before Drive bindings could read file content. Reconnect " +
     "it in Workshop to read Drive files.";
+  const UNSTATED_DOWNLOAD = "Google Drive did not say whether the connected account may download " +
+    "this file, so its content is not read.";
 
   /** The size of a file too large to be worth holding, served only as a stream a test supplies. */
   const BIG = 64 * 1024 * 1024;
-  type ProviderFile = { mimeType: string; content?: Uint8Array; size?: number; canDownload?: boolean };
+  /** A file Drive answers for; `canDownload: null` is one whose answer omits the capability. */
+  type ProviderFile = {
+    mimeType: string; content?: Uint8Array; size?: number; canDownload?: boolean | null;
+  };
   const FILES: Record<string, ProviderFile> = {
     "csv-1": { mimeType: "text/csv", content: CSV_BYTES },
+    "copy-1": { mimeType: "text/csv", content: COPY_BYTES },
     "empty-1": { mimeType: "text/plain", content: new Uint8Array() },
     "big-1": { mimeType: "application/octet-stream", content: new Uint8Array(4_000_010) },
     "stream-1": { mimeType: "application/octet-stream", size: BIG },
@@ -575,6 +1305,9 @@ describe("Drive file reads", () => {
     "doc-1": { mimeType: DOC_MIME },
     "sheet-1": { mimeType: SHEET_MIME },
     "deck-1": { mimeType: SLIDES_MIME },
+    "locked-doc-1": { mimeType: DOC_MIME, canDownload: false },
+    "unflagged-1": { mimeType: "text/csv", content: CSV_BYTES, canDownload: null },
+    "unflagged-doc-1": { mimeType: DOC_MIME, canDownload: null },
     "folder-1": { mimeType: FOLDER_MIME },
     "shortcut-1": { mimeType: "application/vnd.google-apps.shortcut" },
     "form-1": { mimeType: "application/vnd.google-apps.form" },
@@ -584,21 +1317,34 @@ describe("Drive file reads", () => {
   let downloads: (string | null)[];
   /** Replaces the honoured range a download answers with, when a test sets it. */
   let answerDownload: (() => Response) | undefined;
+  /** The file and MIME type of each export, in order. */
+  let exports: { fileId: string; mimeType: string | null }[];
+  /** What an export answers, when a test sets it; by default the file's ID and the MIME type. */
+  let answerExport: (() => Response) | undefined;
 
-  /** Serves {@link FILES}: metadata, and each download's requested range as a 206. */
+  /** Serves {@link FILES}: metadata, each download's requested range as a 206, and exports. */
   function installFileProvider(): string[] {
     const urls: string[] = [];
     downloads = [];
     answerDownload = undefined;
+    exports = [];
+    answerExport = undefined;
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input.toString());
       urls.push(url.toString());
       if (url.hostname !== "www.googleapis.com" || !url.pathname.startsWith("/drive/v3/files/")) {
         throw new Error(`Unexpected provider request: ${url.origin}${url.pathname}`);
       }
-      const id = decodeURIComponent(url.pathname.split("/").at(-1)!);
+      const segments = url.pathname.split("/");
+      const exported = segments.at(-1) === "export";
+      const id = decodeURIComponent(segments.at(exported ? -2 : -1)!);
       const file = FILES[id];
       if (!file) return Response.json({ error: { code: 404, errors: [{ reason: "notFound" }] } }, { status: 404 });
+      if (exported) {
+        const mimeType = url.searchParams.get("mimeType");
+        exports.push({ fileId: id, mimeType });
+        return answerExport?.() ?? new Response(`${id} as ${mimeType}`);
+      }
       if (isDownload(url.toString())) {
         const range = new Headers(init?.headers).get("Range");
         downloads.push(range);
@@ -618,7 +1364,7 @@ describe("Drive file reads", () => {
         modifiedTime: "2026-08-20T12:00:00Z",
         ...file.content ? { size: String(file.content.byteLength) } : {},
         ...file.size === undefined ? {} : { size: String(file.size) },
-        ...file.canDownload === undefined ? {} : { capabilities: { canDownload: file.canDownload } },
+        ...file.canDownload === null ? {} : { capabilities: { canDownload: file.canDownload ?? true } },
       });
     }));
     return urls;
@@ -757,9 +1503,12 @@ describe("Drive file reads", () => {
   });
 
   it.each([
-    ["doc-1", "The requested Drive file is a Google Doc; open it with openGoogleDoc()."],
-    ["sheet-1", "The requested Drive file is a Google Sheet; open it with openGoogleSheet()."],
-    ["deck-1", "The requested Drive file is a Google Slides presentation; open it with openGoogleSlides()."],
+    ["doc-1", "The requested Drive file is a Google Doc; open it with openGoogleDoc(), or export " +
+      "it with exportFile()."],
+    ["sheet-1", "The requested Drive file is a Google Sheet; open it with openGoogleSheet(), or " +
+      "export it with exportFile()."],
+    ["deck-1", "The requested Drive file is a Google Slides presentation; open it with " +
+      "openGoogleSlides(), or export it with exportFile()."],
     ["folder-1", "The requested Drive item is a folder, which has no content to read."],
     ["shortcut-1", "The requested Drive item is a shortcut, which is not followed; read its target instead."],
     ["form-1", "The requested Drive file is a Google-native file (application/vnd.google-apps.form) " +
@@ -779,6 +1528,14 @@ describe("Drive file reads", () => {
     await expect(Promise.resolve(session.readFile("locked-1"))).rejects.toThrow(
       "Google Drive does not let the connected account download this file; its owner or " +
       "administrator has restricted downloading it.");
+    expect(downloads).toEqual([]);
+  });
+
+  // Drive's answer always holds the capabilities asked for, so one without it is not taken as leave.
+  it("refuses a file whose download leave Drive does not state, without downloading", async () => {
+    using session = newSession().session;
+
+    await expect(Promise.resolve(session.readFile("unflagged-1"))).rejects.toThrow(UNSTATED_DOWNLOAD);
     expect(downloads).toEqual([]);
   });
 
@@ -913,6 +1670,70 @@ describe("Drive file reads", () => {
     expect(await bytesOf(read)).toEqual(CSV_BYTES);
   });
 
+  /** A copy of csv-1 and an upload, each waiting to be made as copy-1, with what each holds. */
+  const WAITING_COPY_1: Record<string, { queued: JournalEntry<DriveAction>; holds: Uint8Array }> = {
+    copy: {
+      queued: {
+        id: 1, action: {
+          kind: "copyFile", payload: {
+            fileId: "csv-1", fileName: "csv-1", name: "Copy of csv-1", mimeType: "text/csv",
+            toFolderId: "folder-1", toName: "folder-1", queuedAt: "2026-08-20T12:00:00.000Z",
+            copyId: "copy-1", size: CSV_BYTES.byteLength,
+          },
+        },
+      },
+      holds: CSV_BYTES,
+    },
+    upload: {
+      queued: {
+        id: 1, action: {
+          kind: "uploadFile", payload: {
+            name: "upload.csv", contentType: "text/csv", toFolderId: "folder-1", toName: "folder-1",
+            queuedAt: "2026-08-20T12:00:00.000Z", fileId: "copy-1",
+            file: { handle: "h1", size: UPLOAD_BYTES.byteLength, digest: "d1" },
+          },
+        },
+      },
+      holds: UPLOAD_BYTES,
+    },
+  };
+
+  // Nor one spent checking again that the copy or upload it reads still waits, which waits out any
+  // decision in progress: the stream it hands over, or the file the decision made, must still be
+  // readable.
+  it.each([
+    ["copy", "made meanwhile", true], ["copy", "still waiting", false],
+    ["upload", "made meanwhile", true], ["upload", "still waiting", false],
+  ])("reads a waiting %s past a decision held longer than the idle limit, %s", async (kind, _, made) => {
+    const { queued, holds } = WAITING_COPY_1[kind];
+    let pending = [queued];
+    const rechecking = Promise.withResolvers<void>();
+    const decided = Promise.withResolvers<void>();
+    let checks = 0;
+    const writes: DriveQueue = {
+      ...NO_COMMENTS, access: "write", queued: () => pending,
+      waiting: async read => {
+        if (++checks === 1) return read(pending);
+        rechecking.resolve();
+        await decided.promise;
+        return read(pending);
+      },
+      uploads: { ...NO_COMMENTS.uploads, readStream: async () => new Blob([UPLOAD_BYTES]).stream() },
+    };
+    using session = newSession(undefined, { kind: "account" }, writes).session;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+    const reading = Promise.resolve(session.readFile("copy-1"));
+    await rechecking.promise;
+    await vi.advanceTimersByTimeAsync(2 * FILE_READ_IDLE_MS);
+    if (made) pending = [];
+    decided.resolve();
+    const read = await reading;
+    vi.useRealTimers();
+
+    expect(await bytesOf(read)).toEqual(made ? COPY_BYTES : holds);
+  });
+
   // Nothing limits how many a binding reads at once: an open stream costs it a chunk, not a file.
   it("opens as many reads at once as are asked for", async () => {
     using session = newSession().session;
@@ -937,6 +1758,204 @@ describe("Drive file reads", () => {
       .rejects.toThrow("The requested file is outside this Drive binding.");
     expect(providerUrls).toEqual([]);
     expect(queue.observations).toEqual([]);
+  });
+
+  it("exports a native file, authorizing the export as a read of its content", async () => {
+    const { queue, session } = newSession();
+    using owned = session;
+
+    const exported = await owned.exportFile("doc-1", "md");
+
+    expect(exported).toEqual({
+      mimeType: "text/markdown",
+      modifiedTime: new Date("2026-08-20T12:00:00Z"),
+      content: expect.any(ReadableStream),
+    });
+    expect(await new Response(exported.content).text()).toBe("doc-1 as text/markdown");
+    expect(exports).toEqual([{ fileId: "doc-1", mimeType: "text/markdown" }]);
+    expect(queue.observations.map(({ title, description, subresources }) =>
+      ({ title, description, subresources }))).toEqual([
+      {
+        title: "Open file from Google Drive",
+        description: "Check current metadata for Drive file doc-1 and open it as a file.",
+        subresources: ["drive/file/doc-1"],
+      },
+      // An export is the file's content, which a collaborator needs leave to download to see.
+      {
+        title: "Export file from Google Drive",
+        description: "Export Drive file doc-1 as md.",
+        subresources: ["drive/content/doc-1"],
+      },
+    ]);
+  });
+
+  it.each([
+    ["sheet-1", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+    ["sheet-1", "ods", "application/vnd.oasis.opendocument.spreadsheet"],
+    ["sheet-1", "csv", "text/csv"],
+    ["deck-1", "pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+    ["deck-1", "pdf", "application/pdf"],
+  ] as const)("exports %s as %s", async (fileId, format, mimeType) => {
+    using session = newSession().session;
+
+    expect((await session.exportFile(fileId, format)).mimeType).toBe(mimeType);
+    expect(exports).toEqual([{ fileId, mimeType }]);
+  });
+
+  it.each([
+    ["doc-1", "xlsx", "A Google Doc does not export to xlsx; it exports to docx, odt, rtf, pdf, " +
+      "txt, html, epub, md."],
+    ["sheet-1", "md", "A Google Sheet does not export to md; it exports to xlsx, ods, pdf, csv, tsv."],
+    ["csv-1", "pdf", "Only Google Docs, Sheets and Slides files are exported. The requested Drive " +
+      "item is a file with content of its own; read it with readFile()."],
+    ["folder-1", "pdf", "Only Google Docs, Sheets and Slides files are exported. The requested " +
+      "Drive item is a folder."],
+    ["locked-doc-1", "pdf", "Google Drive does not let the connected account download this file; " +
+      "its owner or administrator has restricted downloading it."],
+    ["unflagged-doc-1", "pdf", UNSTATED_DOWNLOAD],
+  ] as const)("refuses to export %s as %s without asking Drive to", async (fileId, format, message) => {
+    using session = newSession().session;
+
+    await expect(Promise.resolve(session.exportFile(fileId, format))).rejects.toThrow(message);
+    expect(exports).toEqual([]);
+  });
+
+  it("says what to do when the export is over Google's 10 MB", async () => {
+    answerExport = () => Response.json(
+      { error: { code: 403, errors: [{ reason: "exportSizeLimitExceeded" }] } }, { status: 403 });
+    using session = newSession().session;
+
+    await expect(Promise.resolve(session.exportFile("doc-1", "pdf"))).rejects.toThrow(
+      "Google Drive exports at most 10 MB, and this file is larger in that format.");
+  });
+
+  // Its size in that format is a fact about the file's content, which this read was refused.
+  it("withholds Google's size refusal from an export whose read is not authorized", async () => {
+    answerExport = () => Response.json(
+      { error: { code: 403, errors: [{ reason: "exportSizeLimitExceeded" }] } }, { status: 403 });
+    const { queue, session } = newSession();
+    using owned = session;
+    queue.refuse.add("Export file from Google Drive");
+
+    await expect(Promise.resolve(owned.exportFile("doc-1", "pdf")))
+      .rejects.toThrow("Observation refused");
+  });
+
+  it("asks an account connected before content access to reconnect to export", async () => {
+    answerExport = () => Response.json(NOT_AUTHORIZED_TO_FILE, { status: 403 });
+    using session = newSession().session;
+
+    await expect(Promise.resolve(session.exportFile("doc-1", "pdf")))
+      .rejects.toThrow(FILE_ACCESS_MISSING);
+  });
+
+  it("withholds an export whose read is not authorized, ending it", async () => {
+    let cancelled = false;
+    answerExport = () => new Response(new ReadableStream<Uint8Array>({
+      pull: controller => controller.enqueue(new Uint8Array(65_536)),
+      cancel: () => { cancelled = true; },
+    }, { highWaterMark: 0 }));
+    const { queue, session } = newSession();
+    using owned = session;
+    queue.refuse.add("Export file from Google Drive");
+
+    await expect(Promise.resolve(owned.exportFile("doc-1", "pdf")))
+      .rejects.toThrow("Observation refused");
+    expect(exports).toHaveLength(1);
+    expect(cancelled).toBe(true);
+  });
+
+  // Drive exports the file as Google has it, so an export with edits still waiting would look like
+  // one of the file as the binding's own reads show it, edits and all, and would not be.
+  it("refuses to export a file with edits waiting, and exports the others", async () => {
+    const edit: DriveEdit<DriveDocEdits["appendText"]> = {
+      target: { fileId: "doc-1" },
+      change: { type: "appendText", markdown: "More", submittedAt: 0 },
+    };
+    const { queue, session } = newSession(undefined, undefined, {
+      ...NO_COMMENTS,
+      access: "write",
+      queued: () => [{ id: 7, action: { kind: "appendText", payload: edit } }],
+    });
+    using owned = session;
+
+    await expect(Promise.resolve(owned.exportFile("doc-1", "pdf"))).rejects.toThrow(
+      "That file has changes waiting for approval, which an export would leave out");
+    expect(await bytesOf(await owned.exportFile("sheet-1", "csv"))).toEqual(
+      new TextEncoder().encode("sheet-1 as text/csv"));
+    expect(exports).toEqual([{ fileId: "sheet-1", mimeType: "text/csv" }]);
+    expect(queue.observations.map(o => o.title)).toEqual([
+      "Open file from Google Drive", "Open file from Google Drive", "Export file from Google Drive",
+    ]);
+  });
+
+  // The queue is read as it stands: an approval that is running holds reads that replay the queue,
+  // and one of another file, stalled on Google, would otherwise hold the export with it.
+  it("exports a file while an approval is running, without waiting for it to end", async () => {
+    let endApproval!: () => void;
+    const approval = new Promise<void>(resolve => { endApproval = resolve; });
+    const { session } = newSession(undefined, undefined, {
+      ...NO_COMMENTS,
+      access: "write",
+      waiting: read => approval.then(() => read([])),
+      undecided: read => approval.then(() => read([])),
+    });
+    using owned = session;
+
+    expect(await bytesOf(await owned.exportFile("sheet-1", "csv"))).toEqual(
+      new TextEncoder().encode("sheet-1 as text/csv"));
+    endApproval();
+  });
+
+  // pending:<n> names the file a native copy made from then on, which needs no queue read.
+  it("exports a native copy by its pending ID once made, while another approval is running", async () => {
+    let endApproval!: () => void;
+    const approval = new Promise<void>(resolve => { endApproval = resolve; });
+    const { session } = newSession(undefined, undefined, {
+      ...NO_COMMENTS,
+      access: "write",
+      waiting: read => approval.then(() => read([])),
+      undecided: read => approval.then(() => read([])),
+      madeFile: actionId => actionId === 5 ? "sheet-1" : undefined,
+    });
+    using owned = session;
+
+    expect(await bytesOf(await owned.exportFile("pending:5", "csv"))).toEqual(
+      new TextEncoder().encode("sheet-1 as text/csv"));
+    endApproval();
+  });
+
+  // A read-only binding's native sessions replay no queued edit, so the file they read is the one
+  // Google has, and so is its export, even with edits queued before the deployment kept Drive
+  // read-only: those wait until writes are allowed again or the edits are rejected.
+  it("exports a file with edits queued before the binding became read-only", async () => {
+    const edit: DriveEdit<DriveDocEdits["appendText"]> = {
+      target: { fileId: "doc-1" },
+      change: { type: "appendText", markdown: "More", submittedAt: 0 },
+    };
+    const { session } = newSession(undefined, undefined, {
+      ...NO_COMMENTS,
+      waiting: read => read([{ id: 7, action: { kind: "appendText", payload: edit } }]),
+      queued: () => [{ id: 7, action: { kind: "appendText", payload: edit } }],
+    });
+    using owned = session;
+
+    expect(await bytesOf(await owned.exportFile("doc-1", "txt"))).toEqual(
+      new TextEncoder().encode("doc-1 as text/plain"));
+  });
+
+  it("exports only the bound file of an exact-file binding", async () => {
+    const { queue, session } = newSession(undefined, { kind: "file", fileId: "doc-1" });
+    using owned = session;
+
+    expect(await bytesOf(await owned.exportFile("doc-1", "txt"))).toEqual(
+      new TextEncoder().encode("doc-1 as text/plain"));
+    await expect(Promise.resolve(owned.exportFile("sheet-1", "csv")))
+      .rejects.toThrow("The requested file is outside this Drive binding.");
+    expect(exports).toEqual([{ fileId: "doc-1", mimeType: "text/plain" }]);
+    expect(queue.observations.map(o => o.title)).toEqual([
+      "Open file from Google Drive", "Export file from Google Drive",
+    ]);
   });
 });
 
@@ -1084,7 +2103,7 @@ describe("folder-scoped native sessions", () => {
     /** Bytes of content, for a file that has its own. */
     size?: string;
     modifiedTime?: string;
-    capabilities?: { canListChildren: boolean };
+    capabilities?: { canListChildren?: boolean; canDownload?: boolean };
   };
 
   /** The subtree the provider answers from. Tests move files by rewriting `parents` here. */
@@ -1133,8 +2152,11 @@ describe("folder-scoped native sessions", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input.toString());
       if (isDownload(url.toString())) {
-        nativeCalls.push("download");
+        const range = new Headers(init?.headers).get("Range");
+        nativeCalls.push(range?.startsWith("bytes=0-") === false ? `download ${range}` : "download");
         onNativeRead?.();
+        // A range from past the start is answered as one; any other with the whole file.
+        if (range?.startsWith("bytes=0-") === false) return rangedDownload(range);
         const half = PDF_BYTES.byteLength >> 1;
         let sent = 0;
         return new Response(new ReadableStream<Uint8Array>({
@@ -1161,6 +2183,13 @@ describe("folder-scoped native sessions", () => {
           files: files.map(node => ({ ...node, name: node.id, modifiedTime: "2026-08-20T12:00:00Z" })),
         });
       }
+      if (url.pathname.endsWith("/export")) {
+        nativeCalls.push(`export ${url.searchParams.get("mimeType")}`);
+        onNativeRead?.();
+        return new Response("exported", {
+          headers: { "Content-Type": url.searchParams.get("mimeType")! },
+        });
+      }
       if (url.pathname.includes("/drive/v3/files/")) {
         const id = decodeURIComponent(url.pathname.split("/").at(-1)!);
         const node = nodes.get(id);
@@ -1170,7 +2199,7 @@ describe("folder-scoped native sessions", () => {
       nativeCalls.push(url.hostname);
       onNativeRead?.();
       if (url.hostname === "docs.googleapis.com") {
-        return Response.json({
+        return docsGetResponse(url, new Headers(init?.headers), {
           documentId: decodeURIComponent(url.pathname.split("/").at(-1)!),
           title: "Quarterly plan",
           revisionId: "revision-1",
@@ -1186,7 +2215,7 @@ describe("folder-scoped native sessions", () => {
       if (url.hostname === "sheets.googleapis.com" && url.searchParams.has("ranges")) {
         return Response.json({
           sheets: [formatSheet({ sheetId: 0, title: "Sheet1" }, [
-            { startRow: 0, startColumn: 0, formats: [[{ textFormat: { bold: true } }]] },
+            { startRow: 0, startColumn: 0, formats: [[{ textFormat: { bold: true } }, undefined]] },
           ])],
         });
       }
@@ -1200,7 +2229,9 @@ describe("folder-scoped native sessions", () => {
     return nativeCalls;
   }
 
-  function folderSession(nodes: Map<string, Node>, convertPdf?: PdfConverter) {
+  function folderSession(
+    nodes: Map<string, Node>, convertPdf?: PdfConverter, writes: DriveQueue = NO_COMMENTS,
+  ) {
     const queue = new TestApprovalQueue();
     return {
       queue,
@@ -1212,7 +2243,7 @@ describe("folder-scoped native sessions", () => {
         convertPdf,
         { kind: "folder", folderId: ROOT },
         new RpcStub(queue),
-        NO_COMMENTS,
+        writes,
         undefined,
       )),
     };
@@ -1245,7 +2276,7 @@ describe("folder-scoped native sessions", () => {
     const fetched = vi.mocked(fetch);
     const before = fetched.mock.calls.length;
     expect(await sheet.readFormats("A1:B1"))
-      .toEqual({ range: "Sheet1!A1:B1", formats: [[{ bold: true }, null]] });
+      .toEqual({ range: "Sheet1!A1:B1", formats: [[{ bold: true }, null]], rowHeights: [21], columnWidths: [100, 100] });
     const formatUrls = fetched.mock.calls.slice(before)
       .map(([input]) => new URL(input instanceof Request ? input.url : input.toString()))
       .filter(url => url.hostname === "sheets.googleapis.com");
@@ -1463,6 +2494,91 @@ describe("folder-scoped native sessions", () => {
     expect(converter.state.cancelled).toBe(1);
   });
 
+  it("refuses a PDF moved out of the folder during the download, whatever its transcription would", async () => {
+    const nodes = subtree();
+    nodes.set("pdf-1", { id: "pdf-1", mimeType: PDF_MIME, parents: [ROOT], trashed: false });
+    installFolderProvider(nodes);
+    const kept = folderSession(nodes, refusingConverter);
+    using owned = kept.session;
+    await expect(Promise.resolve(owned.readPdf("pdf-1"))).rejects.toThrow(UNTRANSCRIBABLE);
+    expect(kept.queue.observations.map(o => [o.description, o.subresources]).at(-1)).toEqual([
+      "Read the text of Drive file pdf-1.",
+      [`drive/folder/${ROOT}`, "drive/file/pdf-1", "drive/content/pdf-1"],
+    ]);
+
+    installFolderProvider(nodes, () => {
+      nodes.set("pdf-1", { id: "pdf-1", mimeType: PDF_MIME, parents: ["elsewhere"], trashed: false });
+    });
+    const moved = folderSession(nodes, refusingConverter);
+    using other = moved.session;
+    await expect(Promise.resolve(other.readPdf("pdf-1"))).rejects.toThrow(OUTSIDE);
+    expect(moved.queue.observations.map(o => o.title)).toEqual(["Open PDF from Google Drive"]);
+  });
+
+  it("re-proves a PDF's place around each page image read", async () => {
+    const nodes = subtree();
+    nodes.set("pdf-1", { id: "pdf-1", mimeType: PDF_MIME, parents: [ROOT], trashed: false });
+    const nativeCalls = installFolderProvider(nodes);
+    const { queue, session } = folderSession(nodes, scanConverter().convert);
+    using owned = session;
+
+    const result = await owned.readPdf("pdf-1");
+    expect(await new Response(result.text).text()).toBe("-1.\n1 ");
+    expect(nativeCalls).toEqual(["download", "download bytes=4-6", "download bytes=8-10"]);
+    expect(queue.observations.map(o => [o.description, o.subresources]).slice(1)).toEqual([
+      "Read the text of Drive file pdf-1.",
+      "Read page image 1 of Drive file pdf-1, to transcribe it.",
+      "Read page image 2 of Drive file pdf-1, to transcribe it.",
+    ].map(description =>
+      [description, [`drive/folder/${ROOT}`, "drive/file/pdf-1", "drive/content/pdf-1"]]));
+  });
+
+  it.each([
+    ["moved out of the folder", { parents: ["elsewhere"] }],
+    ["rewritten", { modifiedTime: "2026-08-21T09:00:00Z" }],
+  ])("stops transcribing a PDF %s while a page image is read", async (_label, change) => {
+    const nodes = subtree();
+    const pdf = { id: "pdf-1", mimeType: PDF_MIME, parents: [ROOT], trashed: false };
+    nodes.set("pdf-1", pdf);
+    // The change lands as Google is asked for the second page image, the third download.
+    let downloads = 0;
+    installFolderProvider(nodes, () => {
+      if (++downloads === 3) nodes.set("pdf-1", { ...pdf, ...change });
+    });
+    const { queue, session } = folderSession(nodes, scanConverter().convert);
+    using owned = session;
+
+    const result = await owned.readPdf("pdf-1");
+    const reader = result.text.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("-1.");
+    await expect(reader.read()).rejects.toThrow();
+    expect(queue.observations.map(o => o.description)).not.toContain(
+      "Read page image 2 of Drive file pdf-1, to transcribe it.");
+  });
+
+  // No read is under way and the size is the same, so only the modification time kept from the
+  // read the PDF was converted from can show the rewrite.
+  it("stops transcribing a PDF rewritten at the same size between two page image reads", async () => {
+    const nodes = subtree();
+    const pdf = { id: "pdf-1", mimeType: PDF_MIME, parents: [ROOT], trashed: false };
+    nodes.set("pdf-1", pdf);
+    const nativeCalls = installFolderProvider(nodes);
+    const converter = scanConverter(page => {
+      if (page === 2) nodes.set("pdf-1", { ...pdf, modifiedTime: "2026-08-21T09:00:00Z" });
+    });
+    const { queue, session } = folderSession(nodes, converter.convert);
+    using owned = session;
+
+    const result = await owned.readPdf("pdf-1");
+    const reader = result.text.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("-1.");
+    await expect(reader.read()).rejects.toThrow();
+    // Refused before Google is asked for the second page image.
+    expect(nativeCalls).toEqual(["download", "download bytes=4-6"]);
+    expect(queue.observations.map(o => o.description).at(-1)).toBe(
+      "Read page image 1 of Drive file pdf-1, to transcribe it.");
+  });
+
   it("refuses a PDF outside the folder without downloading it", async () => {
     const nodes = subtree();
     nodes.set("pdf-1", { id: "pdf-1", mimeType: PDF_MIME, parents: ["elsewhere"], trashed: false });
@@ -1505,7 +2621,7 @@ describe("folder-scoped native sessions", () => {
   function dataNode(parent: string) {
     return {
       id: "data-1", mimeType: "application/octet-stream", parents: [parent], trashed: false,
-      size: String(PDF_BYTES.byteLength),
+      size: String(PDF_BYTES.byteLength), capabilities: { canDownload: true },
     };
   }
 
@@ -1590,6 +2706,77 @@ describe("folder-scoped native sessions", () => {
     using child = await session.openFolder("nested");
 
     expect(await bytesOf(await child.readFile("data-1"))).toEqual(PDF_BYTES);
+  });
+
+  it("exports a direct child native file, checking its place around the export", async () => {
+    const nodes = subtree();
+    nodes.set("doc-1", {
+      id: "doc-1", mimeType: DOC_MIME, parents: [ROOT], trashed: false,
+      capabilities: { canDownload: true },
+    });
+    const nativeCalls = installFolderProvider(nodes);
+    const { queue, session } = folderSession(nodes);
+    using owned = session;
+
+    const exported = await owned.exportFile("doc-1", "pdf");
+
+    expect(await new Response(exported.content).text()).toBe("exported");
+    expect(nativeCalls).toEqual(["export application/pdf"]);
+    expect(queue.observations.map(o => [o.title, o.subresources])).toEqual([
+      ["Open file from Google Drive", [`drive/folder/${ROOT}`, "drive/file/doc-1"]],
+      ["Export file from Google Drive",
+        [`drive/folder/${ROOT}`, "drive/file/doc-1", "drive/content/doc-1"]],
+    ]);
+  });
+
+  it("refuses an export of a file moved out of the folder before Drive answered", async () => {
+    const nodes = subtree();
+    const doc = {
+      id: "doc-1", mimeType: DOC_MIME, parents: [ROOT], trashed: false,
+      capabilities: { canDownload: true },
+    };
+    nodes.set("doc-1", doc);
+    installFolderProvider(nodes, () => nodes.set("doc-1", { ...doc, parents: ["elsewhere"] }));
+    const { queue, session } = folderSession(nodes);
+    using owned = session;
+
+    await expect(Promise.resolve(owned.exportFile("doc-1", "pdf"))).rejects.toThrow(OUTSIDE);
+    expect(queue.observations.map(o => o.title)).toEqual(["Open file from Google Drive"]);
+  });
+
+  // The folder is proved again with Drive requests before the export is asked for, in which time
+  // another call can queue an edit to the file that the export would leave out.
+  it("refuses an export of a file an edit was queued to while the folder was proved again", async () => {
+    const nodes = subtree();
+    nodes.set("doc-1", {
+      id: "doc-1", mimeType: DOC_MIME, parents: [ROOT], trashed: false,
+      capabilities: { canDownload: true },
+    });
+    const nativeCalls = installFolderProvider(nodes);
+    const edit: DriveEdit<DriveDocEdits["appendText"]> = {
+      target: { fileId: "doc-1" },
+      change: { type: "appendText", markdown: "More", submittedAt: 0 },
+    };
+    let checked = false;
+    let queued = false;
+    const answered = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (checked && new Request(input, init).url.includes("/batch/")) queued = true;
+      return answered(input, init);
+    });
+    const { session } = folderSession(nodes, undefined, {
+      ...NO_COMMENTS,
+      access: "write",
+      queued: () => {
+        checked = true;
+        return queued ? [{ id: 7, action: { kind: "appendText", payload: edit } }] : [];
+      },
+    });
+    using owned = session;
+
+    await expect(Promise.resolve(owned.exportFile("doc-1", "pdf"))).rejects.toThrow(
+      "That file has changes waiting for approval, which an export would leave out");
+    expect(nativeCalls).toEqual([]);
   });
 });
 
@@ -1846,7 +3033,7 @@ describe("Drive comment actions", () => {
       let doc = { ...headedDoc(), revisionId: `revision-${this.revision}` };
       if (request.method === "GET") {
         if (url.searchParams.get("commentsViewMode") !== "COMMENTS_VIEW_MODE_INCLUDED") {
-          return Response.json(doc);
+          return docsGetResponse(url, request.headers, doc);
         }
         return Response.json({ ...doc, suggestions: this.suggestions.map(suggestion => ({
           suggestionId: suggestion.suggestionId, summaryText: suggestion.summaryText,
@@ -1994,9 +3181,14 @@ describe("Drive comment actions", () => {
 
   const posts = () => provider.requests.filter(request => request.startsWith("POST /drive/v3/files/"));
 
-  it("declares one auto-approvable kind for every comment write, beside the edits' kinds", async () => {
-    expect(await binding().autoApprovable())
-      .toEqual([{ tag: "driveComments", label: "Drive comments" }, ...DRIVE_SLIDES_KINDS, ...DRIVE_SHEETS_KINDS, ...DRIVE_DOCS_KINDS]);
+  it("declares one auto-approvable kind for every comment write, beside renames, copies and the edits' kinds", async () => {
+    expect(await binding().autoApprovable()).toEqual([
+      { tag: "driveComments", label: "Drive comments" }, { tag: "driveRenames", label: "Drive renames" },
+      { tag: "driveCopies", label: "Drive copies" },
+      { tag: "driveExportCopies", label: "Drive exported copies" },
+      { tag: "driveUploads", label: "Drive uploads" },
+      ...DRIVE_SLIDES_KINDS, ...DRIVE_SHEETS_KINDS, ...DRIVE_DOCS_KINDS,
+    ]);
   });
 
   describe("access level", () => {
@@ -2090,7 +3282,8 @@ describe("Drive comment actions", () => {
           url: "https://drive.google.com/drive/my-drive",
           title: "Google Drive Account",
           snippet: "Read-only: find files anywhere this Google account can read in Drive, read " +
-            "native Google Docs, Sheets and Slides, read PDFs' text with readPdf() and any other " +
+            "native Google Docs, Sheets and Slides and export them with exportFile(), read PDFs' " +
+            "text with readPdf() and any other " +
             "file's bytes with readFile(), and read comments",
           suggestedBindingName: "GOOGLE_DRIVE",
           tsType: "GoogleDriveReadSession",
@@ -2099,17 +3292,20 @@ describe("Drive comment actions", () => {
           url: "https://drive.google.com/drive/my-drive",
           title: "Google Drive Account (read and write)",
           snippet: "Read and write: find files anywhere this Google account can read in Drive, " +
-            "read native Google Docs, Sheets and Slides, read PDFs' text with readPdf() and any " +
+            "read native Google Docs, Sheets and Slides and export them with exportFile(), read " +
+            "PDFs' text with readPdf() and any " +
             "other file's bytes with readFile(), queue edits to Google Docs, Sheets and Slides files, " +
-            "read and queue comments, change who files are shared with, and move files",
+            "read and queue comments, change who files are shared with, and move, copy and upload files",
           suggestedBindingName: "GOOGLE_DRIVE",
           tsType: "GoogleDriveSession",
         },
         {
           url: FOLDER_URL,
           title: "folder-root",
-          snippet: "Read-only: list and search direct children, navigate child folders, read " +
-            "native Google Docs, Sheets and Slides, read PDFs' text with readPdf() and any other " +
+          snippet: "Read-only: list and search direct children, navigate child folders, follow shortcuts " +
+            "among them to files and folders elsewhere in Drive for reading, read " +
+            "native Google Docs, Sheets and Slides and export them with exportFile(), read PDFs' " +
+            "text with readPdf() and any other " +
             "file's bytes with readFile(), and read comments on direct children in Drive folder " +
             "\"folder-root\"",
           suggestedBindingName: "GOOGLE_DRIVE_FOLDER",
@@ -2118,11 +3314,13 @@ describe("Drive comment actions", () => {
         {
           url: FOLDER_URL,
           title: "folder-root (read and write)",
-          snippet: "Read and write: list and search direct children, navigate child folders, read " +
-            "native Google Docs, Sheets and Slides, read PDFs' text with readPdf() and any other " +
+          snippet: "Read and write: list and search direct children, navigate child folders, follow shortcuts " +
+            "among them to files and folders elsewhere in Drive for reading, read " +
+            "native Google Docs, Sheets and Slides and export them with exportFile(), read PDFs' " +
+            "text with readPdf() and any other " +
             "file's bytes with readFile(), queue edits to Google Docs, Sheets and Slides files among " +
             "direct children, read and queue comments on direct children, change who they and the " +
-            "folder are shared with, and move them within Drive folder \"folder-root\"",
+            "folder are shared with, move and copy them, and upload files within Drive folder \"folder-root\"",
           suggestedBindingName: "GOOGLE_DRIVE_FOLDER",
           tsType: "GoogleDriveFolderSession",
         },
@@ -2130,7 +3328,8 @@ describe("Drive comment actions", () => {
           url: FILE_URL,
           title: "doc-1",
           snippet: "Read-only: read metadata and, when native, Google Doc, Sheet or Slides " +
-            "content, with readPdf() a PDF's text, or with readFile() the bytes of any other " +
+            "content or with exportFile() an export of it, with readPdf() a PDF's text, or with " +
+            "readFile() the bytes of any other " +
             "file, and comments, from Drive file \"doc-1\"",
           suggestedBindingName: "GOOGLE_DRIVE_FILE",
           tsType: "GoogleDriveReadSession",
@@ -2139,7 +3338,8 @@ describe("Drive comment actions", () => {
           url: FILE_URL,
           title: "doc-1 (read and write)",
           snippet: "Read and write: read metadata and, when native, Google Doc, Sheet or Slides " +
-            "content, with readPdf() a PDF's text, or with readFile() the bytes of any other " +
+            "content or with exportFile() an export of it, with readPdf() a PDF's text, or with " +
+            "readFile() the bytes of any other " +
             "file, from Drive file \"doc-1\", queue edits to it when it is a Google Docs, Sheets or " +
             "Slides file, read and queue comments on it, and change who it is shared with",
           suggestedBindingName: "GOOGLE_DRIVE_FILE",
@@ -2462,7 +3662,7 @@ describe("Drive comment actions", () => {
           let doc = headedDoc();
           let run = doc.tabs[0].documentTab.body.content[4].paragraph!.elements[0];
           run.textRun!.content = "We ship: launch is in May.\n";
-          return Response.json(doc);
+          return docsGetResponse(new URL(request.url), request.headers, doc);
         }
         return fetch(request);
       });

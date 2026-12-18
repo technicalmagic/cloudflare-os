@@ -37,7 +37,7 @@ async function withWorkspace(fn: (workspace: Workspace) => Promise<void>): Promi
     let impl = (instance as unknown as { impl: any }).impl;
     impl.ownerId = OWNER_USER_ID;
     impl.ensureAmbientCapsules = async () => {};
-    impl.markOutputsDirty = () => {};
+    impl.markListingDirty = () => {};
     impl.startAgent = () => {};
     let owner = {
       id: OWNER_USER_ID,
@@ -48,7 +48,7 @@ async function withWorkspace(fn: (workspace: Workspace) => Promise<void>): Promi
       },
       setWorkspaceLastActive: async () => {},
     };
-    impl.users = { idFromString: (id: string) => id, get: () => owner };
+    impl.users = { idFromString: (id: string) => id, idFromName: () => OWNER_USER_ID, get: () => owner };
     using notifyClosed = new NativeRpcStub<() => void>(() => {});
     using client = await instance.open(OWNER_USER_ID, OWNER.id, notifyClosed);
     await fn({ impl, client });

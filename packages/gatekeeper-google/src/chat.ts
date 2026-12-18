@@ -1071,7 +1071,7 @@ class ChatSpaceImpl extends ChatRpcTarget implements ChatSpace {
       messagePages(this.ctx, this.#spaceName, { ...options, order: options.order ?? "newestFirst" }),
       "Read Google Chat messages",
       count => `Read ${count} message(s) from ${this.#spaceName}, including sender, text, ` +
-        "cards, attachments, and reactions.",
+        "quoted message, cards, buttons, attachments, and reactions.",
       this.#spaceName);
   }
 
@@ -1299,8 +1299,8 @@ class ChatMessageImpl extends ChatRpcTarget implements ChatMessage {
     await observe(
       this.ctx,
       "Read a Google Chat message",
-      `Read the sender, text, cards, attachments, and reactions of message ${info.id} in ` +
-      `${info.spaceId}.`,
+      "Read the sender, text, quoted message, cards, buttons, attachments, and reactions of " +
+      `message ${info.id} in ${info.spaceId}.`,
       spaceSubresources([info.spaceId]));
     return info;
   }
@@ -1504,7 +1504,7 @@ class ChatHookDeliveryImpl extends RpcTarget implements ChatHookDelivery {
     try {
       await observe(ctx, "Receive a new Google Chat message",
         `Read a new message from ${userLabel(info.sender)} in ${threadName ?? spaceName}, ` +
-        "including its text, cards, attachments, and reactions.",
+        "including its text, quoted message, cards, buttons, attachments, and reactions.",
         spaceSubresources([spaceName]));
     } catch (error) {
       message[Symbol.dispose]();
@@ -1890,7 +1890,13 @@ export class GoogleChatGatekeeperImpl
   async rejectAction(actionId: number): Promise<void | { restart?: boolean }> {
     const store = new ChatStore(this.ctx.storage);
     const action = store.get(actionId);
-    if (!action) throw new Error(`Unknown pending Google Chat action: ${actionId}`);
+    // No record: the overseer still lists this action as pending, but we hold nothing for it. Most
+    // often an apply ran here and removed the record, but its reply was lost before the overseer
+    // recorded it, so the write may already be in Google. Nothing here can be withdrawn or undone,
+    // and throwing would leave the overseer's record pending for good, with every discard failing
+    // the same way. So the reject succeeds as a no-op, as the kit's journal does, and the overseer
+    // marks the action rejected.
+    if (!action) return;
     if (this.#inFlight.has(actionId)) {
       throw new Error("This Google Chat action is being applied and can no longer be rejected.");
     }

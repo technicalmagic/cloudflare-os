@@ -3,14 +3,14 @@ import { env, RpcStub as NativeRpcStub } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import type { RpcStub } from "capnweb";
 import type {
-  AiChatAuthorInfo, AiChatMessage, AiChatMetadata, AiChatStreamEvent, AiChatSubscriber,
+  AiChatAuthorInfo, AiChatHistoryPage, AiChatMessage, AiChatMetadata, AiChatStreamEvent, AiChatSubscriber,
   ChatCodeBase, ChatGadgetPin, Overseer, WorkpieceSummary,
 } from "@gadgets/workshop-shared/api";
 import { diffFiles, type CodeChange, type CodeContent, type FileChange }
   from "@gadgets/workshop-shared/code-change";
 import { keyString } from "@gadgets/typed-storage";
 import type { OverseerDurableObject } from "../src/overseer.js";
-import { buildCompactionState } from "../src/agent-compaction";
+import { buildCompactionState, chatChangeStatuses } from "../src/agent-compaction";
 import { OVERSEER_STORAGE_VERSION } from "../src/storage-schema/overseer-migrations";
 import { CodePreviewManager } from "../src/code-preview";
 import { COMMIT_1, FIXTURE_OBJECTS, PACKED_OIDS, b64Bytes } from "./git-cache-fixtures";
@@ -57,7 +57,7 @@ async function withClient(fn: (impl: any, client: Overseer) => Promise<void>): P
     let ownerId = impl.users.newUniqueId().toString();
     impl.ownerId = ownerId;
     impl.ensureAmbientCapsules = async () => {};
-    impl.markOutputsDirty = () => {};
+    impl.markListingDirty = () => {};
     let client = await instance.open(
         ownerId, "owner-profile", new NativeRpcStub<() => void>(() => {}));
     await fn(impl, client);
@@ -469,6 +469,197 @@ describe("worktrees in the chat change stream", () => {
   }));
 });
 
+// The reader of stored objects alone, which a caller that must not reach a connection gives.
+const localReader = (impl: any) => (commit: string, path: string) =>
+    impl.gitCache.readLocalFileAtCommitIfExists(commit, path);
+
+// Chat 1's stored metadata, which getCurrentChatContent() takes beside the chat's id.
+const metaOf = (impl: any) => impl.storage.chatMeta.get(1)!;
+
+// Chat 1 with a worktree at a commit of three files, a.txt edited by a step's message and
+// src/b.txt by a live row: the two places a fold reads a base.
+async function editedWorktree(impl: any): Promise<{ id: number, c1: string }> {
+  addChat(impl, 1);
+  let c1 = await commitFiles(impl,
+      { "a.txt": "one\n", "src/b.txt": "bee\n", "src/c.txt": "sea\n" });
+  let { id } = await createThroughBarrier(impl, 1, c1);
+  await barrier(impl, 1, { changes: [{ change: editChange(id, "a.txt", "one\n", "one!\n") }]});
+  await submit(impl, 1, "cli", editChange(id, "src/b.txt", "bee\n", "bee!\n"));
+  expect(chatMessages(impl, 1).filter(msg => msg.type === "changes" && msg.change !== undefined))
+      .toHaveLength(1);
+  expect(impl.listLiveChatChanges(1, codeBaseOf(impl, 1).generation)).toHaveLength(1);
+  return { id, c1 };
+}
+
+// Records the paths the fold asks its default reader, readFileAtCommit(), for.
+function recordDefaultReads(impl: any): string[] {
+  let asked: string[] = [];
+  let readFileAtCommit = impl.readFileAtCommit.bind(impl);
+  impl.readFileAtCommit = (commit: string, path: string) => {
+    asked.push(path);
+    return readFileAtCommit(commit, path);
+  };
+  return asked;
+}
+
+describe("the reader a fold takes for worktree edit bases", () => {
+  it("folds the same content from stored objects alone, never asking the reader that pulls",
+      () => withImpl(async impl => {
+    let { id } = await editedWorktree(impl);
+    let asked = recordDefaultReads(impl);
+
+    impl.invalidateChatContent(1);
+    let byDefault = await impl.getCurrentChatContent(1, metaOf(impl));
+    expect(Object.fromEntries(byDefault.get(id)))
+        .toEqual({ "a.txt": "one!\n", "src/b.txt": "bee!\n" });
+    // The base of the message's edit, then of the live row's.
+    expect(asked).toEqual(["a.txt", "src/b.txt"]);
+
+    impl.invalidateChatContent(1);
+    let local = await impl.getCurrentChatContent(1, metaOf(impl), localReader(impl));
+    expect(local).not.toBe(byDefault);
+    expect(local).toEqual(byDefault);
+    expect(asked).toEqual(["a.txt", "src/b.txt"]);
+
+    // A fold as the log stood, which reads no live row, takes the reader too.
+    let through = chatMessages(impl, 1).at(-1)!.sequence;
+    let built = await impl.buildChatContent(1, through, localReader(impl));
+    expect(Object.fromEntries(built.get(id))).toEqual({ "a.txt": "one!\n" });
+    expect(asked).toEqual(["a.txt", "src/b.txt"]);
+  }));
+
+  it("fails rather than pulls when a base is not stored, and caches nothing",
+      () => withImpl(async impl => {
+    let { id, c1 } = await editedWorktree(impl);
+    // A connection that every missing object below is recorded as pullable from.
+    impl.storage.gatekeepers.put({ id: 99, resourceTitle: "Conn", class: {} as any });
+    let reached = 0;
+    impl.getGatekeeperFacet = () => {
+      reached++;
+      throw new Error("the fold reached a connection");
+    };
+
+    // The base of the message's edit, then of the live row's.
+    for (let path of ["a.txt", "src/b.txt"]) {
+      let blob = impl.gitCache.localPathEntryAtCommit(c1, path).oid;
+      let stored = impl.storage.gitObjects.get(blob)!;
+      impl.storage.gitObjectMetadata.put(
+          { oid: blob, type: "blob", onRemote: [99], pullableFrom: [], pendingPush: [] });
+      impl.storage.gitObjects.delete(blob);
+      impl.invalidateChatContent(1);
+
+      await expect(impl.getCurrentChatContent(1, metaOf(impl), localReader(impl)))
+          .rejects.toThrow(`The blob ${blob} is not in the workspace's git store.`);
+      expect(reached).toBe(0);
+
+      // The failed fold cached nothing: the default one reads the base itself, through the
+      // connection while the blob is missing and from the store once it is back.
+      await expect(impl.getCurrentChatContent(1, metaOf(impl)))
+          .rejects.toThrow("the fold reached a connection");
+      expect(reached).toBe(1);
+      reached = 0;
+      impl.storage.gitObjects.put(stored);
+      expect(await workpieceContent(impl, 1, id))
+          .toEqual({ "a.txt": "one!\n", "src/b.txt": "bee!\n" });
+      expect(reached).toBe(0);
+    }
+  }));
+
+  it("takes a reader's undefined as final, and reads through readFileAtCommit() without one",
+      () => withImpl(async impl => {
+    let { id, c1 } = await editedWorktree(impl);
+    let asked = recordDefaultReads(impl);
+    let content: CodeContent = new Map([[id, new Map()]]);
+    let change = editChange(id, "src/c.txt", "sea\n", "sea!\n");
+    let worktreeBases = new Map([[id, c1]]);
+
+    expect(await impl.seedWorktreeEditBases(content, change, worktreeBases, () => undefined))
+        .toBe(content);
+    expect(asked).toEqual([]);
+    let seeded = await impl.seedWorktreeEditBases(content, change, worktreeBases);
+    expect(asked).toEqual(["src/c.txt"]);
+    expect(Object.fromEntries(seeded.get(id))).toEqual({ "src/c.txt": "sea\n" });
+
+    // The whole fold likewise, at the message's edit and at the live row's: with no base text
+    // the edit is of an absent file, and the default reader is not asked instead.
+    asked.length = 0;
+    impl.invalidateChatContent(1);
+    await expect(impl.getCurrentChatContent(1, metaOf(impl), () => undefined))
+        .rejects.toThrow(`edit of absent file: gadget ${id} a.txt`);
+    let onlyMessageBase = (commit: string, path: string) =>
+        path === "a.txt" ? localReader(impl)(commit, path) : undefined;
+    await expect(impl.getCurrentChatContent(1, metaOf(impl), onlyMessageBase))
+        .rejects.toThrow(`edit of absent file: gadget ${id} src/b.txt`);
+    expect(asked).toEqual([]);
+  }));
+
+  it("counts a live row's paths among the touched ones, a removed path included",
+      () => withImpl(async impl => {
+    let { id } = await editedWorktree(impl);
+    await submit(impl, 1, "cli-2",
+        { [id]: [["src/c.txt", { remove: true }], ["new.txt", { set: "fresh\n" }]] });
+    let messages = chatMessages(impl, 1);
+    let statuses = chatChangeStatuses(messages);
+    let liveRows = impl.listLiveChatChanges(1, codeBaseOf(impl, 1).generation);
+    expect(liveRows).toHaveLength(2);
+
+    // With two arguments, the messages alone.
+    expect(impl.worktreeTouchedPaths(messages, statuses))
+        .toEqual(new Map([[id, new Set(["a.txt"])]]));
+    let touched = impl.worktreeTouchedPaths(messages, statuses, liveRows);
+    expect(touched)
+        .toEqual(new Map([[id, new Set(["a.txt", "src/b.txt", "src/c.txt", "new.txt"])]]));
+    // A worktree no message touched is listed for its live rows alone.
+    expect(impl.worktreeTouchedPaths([], new Map(), liveRows))
+        .toEqual(new Map([[id, new Set(["src/b.txt", "src/c.txt", "new.txt"])]]));
+
+    // An accept materializes every row before it asks, and so reads the same paths from the
+    // messages alone.
+    impl.materializeChatChanges(1);
+    expect(impl.listLiveChatChanges(1, codeBaseOf(impl, 1).generation)).toEqual([]);
+    let materialized = chatMessages(impl, 1);
+    expect(impl.worktreeTouchedPaths(materialized, chatChangeStatuses(materialized)))
+        .toEqual(touched);
+  }));
+
+  it("counts no path of a reverted message, from before an accept, or of a gadget",
+      () => withImpl(async impl => {
+    let { id } = await editedWorktree(impl);
+    // What chat 1's worktrees have touched, as its log and its live rows stand.
+    let touched = () => {
+      let messages = chatMessages(impl, 1);
+      return impl.worktreeTouchedPaths(messages, chatChangeStatuses(messages),
+          impl.listLiveChatChanges(1, codeBaseOf(impl, 1).generation));
+    };
+    // The pin a client declares with a first modification: the worktree's accepted commit.
+    let pin = () => [{ gadgetId: id, baseCommit: impl.storage.gadgets.get(id)!.pinBase }];
+    expect(touched()).toEqual(new Map([[id, new Set(["a.txt", "src/b.txt"])]]));
+
+    // A revert of everything discards the live row, and the message it reverted counts for
+    // nothing.
+    await impl.revertChanges(1, 0, USER);
+    expect(touched()).toEqual(new Map());
+
+    // An accept closes the epoch: its boundary clears the paths of the messages before it, and
+    // a row of the epoch it opens is counted after it.
+    await submit(impl, 1, "cli-2", { [id]: [["new.txt", { set: "fresh\n" }]] }, pin());
+    expect(touched()).toEqual(new Map([[id, new Set(["new.txt"])]]));
+    expect(await impl.mergeChanges(1, USER_META, "client-user")).toEqual({ outcome: "merged" });
+    expect(touched()).toEqual(new Map());
+    await submit(impl, 1, "cli-3", { [id]: [["later.txt", { set: "later\n" }]] }, pin());
+    expect(touched()).toEqual(new Map([[id, new Set(["later.txt"])]]));
+
+    // Only worktrees are listed: a step that changes a gadget beside one adds the worktree's
+    // path alone.
+    let gadget = impl.createGadget("Gadget", "GADGET_X", 1);
+    await barrier(impl, 1, { changes: [{ change: {
+      [gadget.id]: [["main.js", { set: "code\n" }]],
+      [id]: [["src/c.txt", { remove: true }]],
+    } }]});
+    expect(touched()).toEqual(new Map([[id, new Set(["later.txt", "src/c.txt"])]]));
+  }));
+});
+
 describe("worktree lifecycle", () => {
   it("a revert covering the creation keeps the worktree, rolling back its content and head",
       () => withImpl(async impl => {
@@ -670,6 +861,114 @@ describe("client delivery of worktree content", () => {
     expect(page.compacted!.to).toBe(compactedTo);
     expect(page.compacted!.proposedChange)
         .toEqual({ [id]: [["secret.txt", { set: "worktree content\n" }]] });
+  }));
+
+  // A page is one RPC reply, which fails past 32 MiB: ten 2 MiB images would take it most of the
+  // way there, in base64.
+  it("getChatHistory inlines images up to a page's budget, newest first",
+      () => withClient(async (impl, client) => {
+    let user = env.TEST_USER.getByName(crypto.randomUUID());
+    let png = (i: number) => {
+      let bytes = new Uint8Array(2 * 1024 * 1024);
+      bytes.set([0x89, 0x50, 0x4E, 0x47, i]);
+      return { oid: impl.gitCache.writeBlob(bytes).oid, mimeType: "image/png", name: `${i}.png` };
+    };
+    let chatId = await impl.newChat(user, USER_META, "First five",
+        { attachments: [0, 1, 2, 3, 4].map(png) });
+    await impl.sendChatMessage(user, USER_META, chatId, "Five more",
+        { attachments: [5, 6, 7, 8, 9].map(png) });
+
+    let page = await client.getChatHistory(chatId);
+    let inlined = page.messages.flatMap(msg => msg.type === "message" ? msg.attachments ?? [] : [])
+        .filter(attachment => attachment.content !== undefined).map(attachment => attachment.name);
+    expect(inlined).toEqual(["5.png", "6.png", "7.png", "8.png"]);
+    // A message on its own still carries all of its images.
+    let last = page.messages.findLast(msg => msg.type === "message")!;
+    let alone = await client.getChatMessage(chatId, last.sequence);
+    expect(alone?.type === "message" && alone.attachments?.every(a => a.content)).toBe(true);
+  }));
+
+  it("bounded history crosses checkpoints, stays within its chat, and pages sparse sequences without gaps",
+      () => withClient(async (impl, client) => {
+    addChat(impl, 1);
+    addChat(impl, 2);
+    for (let chatId of [1, 2]) {
+      for (let sequence of [0, 2, 5, 9, 10]) {
+        impl.storage.chats.put({chatId, sequence, type: "message", message: `message ${sequence}`,
+          author: USER, timestamp: new Date(chatId * 100 + sequence)});
+      }
+    }
+    let messages = chatMessages(impl, 1);
+    impl.storage.chatCompactions.put({
+      chatId: 1, compactedTo: 5, summary: "summary",
+      ...buildCompactionState(messages, 5, [], undefined),
+    });
+    impl.storage.chatMeta.put({...impl.storage.chatMeta.get(1)!, compactedTo: 5});
+
+    let latest = await client.getChatHistory(1, undefined, 2);
+    expect(latest.messages.map(m => [m.chatId, m.sequence])).toEqual([[1, 9], [1, 10]]);
+    expect(latest.nextBeforeSequence).toBe(9);
+    expect(latest.compacted).toBeUndefined();
+    let earlier = await client.getChatHistory(1, latest.nextBeforeSequence, 2);
+    expect(earlier.messages.map(m => m.sequence)).toEqual([2, 5]);
+    expect(earlier.nextBeforeSequence).toBe(2);
+    let first = await client.getChatHistory(1, earlier.nextBeforeSequence, 2);
+    expect(first.messages.map(m => m.sequence)).toEqual([0]);
+    expect(first.nextBeforeSequence).toBeUndefined();
+
+    // Existing consumers still get the checkpoint and its complete tail.
+    let legacy = await client.getChatHistory(1);
+    expect(legacy.messages.map(m => m.sequence)).toEqual([5, 9, 10]);
+    expect(legacy.compacted?.to).toBe(5);
+    expect((await client.getChatHistory(1, 5)).messages.map(m => m.sequence)).toEqual([0, 2]);
+    expect((await client.getChatHistory(1, 5, 2)).nextBeforeSequence).toBeUndefined();
+    expect((await client.getChatHistory(1, 0, 2)).messages).toEqual([]);
+    expect((await client.getChatHistory(999, undefined, 2)).messages).toEqual([]);
+  }));
+
+  it("bounded history stops a page once its code changes pass the inline budget, keeping one",
+      () => withClient(async (impl, client) => {
+    addChat(impl, 1);
+    // Seven changes of 1.5M characters each (3 MB as serialized): three pass the 8 MB budget.
+    let text = "x".repeat(1.5 * 1024 * 1024);
+    for (let sequence = 0; sequence < 7; sequence++) {
+      impl.storage.chats.put({chatId: 1, sequence, type: "changes", author: USER,
+        timestamp: new Date(sequence), change: {1: [["big.txt", {set: text}]]}} as never);
+    }
+    let latest = await client.getChatHistory(1, undefined, 200);
+    expect(latest.messages.map(m => m.sequence)).toEqual([4, 5, 6]);
+    expect(latest.nextBeforeSequence).toBe(4);
+    let middle = await client.getChatHistory(1, latest.nextBeforeSequence, 200);
+    expect(middle.messages.map(m => m.sequence)).toEqual([1, 2, 3]);
+    let rest = await client.getChatHistory(1, middle.nextBeforeSequence, 200);
+    expect(rest.messages.map(m => m.sequence)).toEqual([0]);
+    expect(rest.nextBeforeSequence).toBeUndefined();
+  }));
+
+  it("bounded history never inlines image bytes, which stay fetchable on demand",
+      () => withClient(async (impl, client) => {
+    addChat(impl, 1);
+    let id = crypto.randomUUID(), bytes = Uint8Array.of(0x89, 0x50, 0x4e, 0x47);
+    impl.storage.chatAttachmentContent.put({fileId: id, data: bytes, state: {type: "committed", chatId: 1}});
+    impl.storage.chats.put({chatId: 1, sequence: 0, type: "message", message: "look",
+      author: USER, timestamp: new Date(0),
+      attachments: [{id, mimeType: "image/png", size: bytes.byteLength}]});
+
+    let attachmentsOf = (page: AiChatHistoryPage) => {
+      let message = page.messages[0];
+      return message.type === "message" ? message.attachments : undefined;
+    };
+    expect(attachmentsOf(await client.getChatHistory(1, undefined, 10))).toEqual(
+        [{id, mimeType: "image/png", size: bytes.byteLength}]);
+    expect(new Uint8Array(await client.getChatAttachmentContent(1, id))).toEqual(bytes);
+    // Unbounded (checkpoint) pages still inline images.
+    expect(attachmentsOf(await client.getChatHistory(1))?.[0].content).toEqual(bytes);
+  }));
+
+  it("rejects invalid bounded history sizes", () => withClient(async (_impl, client) => {
+    for (let limit of [0, -1, 1.5, 201]) {
+      await expect(client.getChatHistory(1, undefined, limit)).rejects.toThrow("limit");
+    }
   }));
 
   it("a worktree is a proposed change once edited or committed, not merely created; not after accept",
